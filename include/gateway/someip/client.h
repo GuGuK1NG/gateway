@@ -15,10 +15,7 @@
 //   收到报文 -> decode -> client.handle_response(msg) -> 匹配上就处理
 //   定时调用 client.poll_timeouts(now_ms) -> 拿到超时的 RequestId 列表
 //
-// 分工：
-//   本头文件（接口 + 契约）      已完成
-//   src/someip/client.cpp        待实现
-//   tests/test_someip_client.cpp 已完成，现在是红的
+// M3.2.3 已完成验收（141 checks）：Session 分配与回绕、响应匹配、超时检测。
 
 #pragma once
 

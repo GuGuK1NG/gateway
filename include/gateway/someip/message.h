@@ -22,10 +22,7 @@
 //   总长度   = 16 + payload.size()
 //   Length   = 总长度 - 8 = 8 + payload.size()
 //
-// 分工：
-//   本头文件（接口 + 契约）      已完成
-//   src/someip/message.cpp       待实现
-//   tests/test_someip_message.cpp 已完成，现在是红的
+// M3.2.1 已完成验收（207 checks）：16 字节头、Length 语义、边界检查、四类解码错误。
 
 #pragma once
 

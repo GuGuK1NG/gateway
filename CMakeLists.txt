@@ -66,7 +66,7 @@ add_library(gateway_someip STATIC
     src/someip/client.cpp
     src/someip/event.cpp
     src/someip/framer.cpp)
-target_link_libraries(gateway_someip PUBLIC gateway_base Threads::Threads)
+target_link_libraries(gateway_someip PUBLIC gateway_base)
 
 # ---- 可执行程序 ----
 add_subdirectory(app)

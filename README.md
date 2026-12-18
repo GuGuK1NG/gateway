@@ -1,6 +1,8 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M1.1 无锁队列（接口就绪，实现待填）**。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2 SOME/IP（协议层返工中）**。
+
+> 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。已完成/未完成能力见文末「已实现矩阵」。
 
 ---
 
@@ -183,30 +185,6 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 
 ---
 
-## 当前任务：M1.1 SpscQueue
-
-### 验收标准
-
-`test_spsc_queue` 全绿，**7 个用例**：
-
-| 用例 | 测什么 |
-|---|---|
-| `pop_on_empty` | 空队列 pop 失败，且不改 out |
-| `fifo_order` | 先进先出顺序不错 |
-| `capacity_boundary` | 能放满 Capacity 个，第 Capacity+1 个被拒 |
-| `wraparound` | 游标绕回后仍然正确 |
-| `non_trivial_type` | `std::string` 的构造/析构没写坏 |
-| `move_only_type` | `std::unique_ptr` 只能移动 |
-| `concurrent_single_producer_consumer` | 20 万条不丢、不乱序、不死锁 |
-
-### 契约（改接口前先读）
-
-完整契约在 `include/gateway/base/spsc_queue.h` 头部注释里。三条最容易违反的：
-
-1. **只能 1 生产者 1 消费者**。这不是 MPMC 队列。
-2. **`size()` 只是快照**，不能用来判断"有没有数据"，更不能用它同步。
-3. **`try_push` 失败不能覆盖旧元素**，`try_pop` 失败不能改 `out`。
-
 ---
 
 ## 思考题（实现前先想清楚，面试会问）
@@ -228,6 +206,26 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | 测试卡住不动 | 生产者/消费者自旋死等；先看是不是满/空判定写反了 |
 | `double free` / `use-after-free` | 元素析构管了两遍：`push` 时没转移所有权，或 `pop` 时没销毁 |
 | TSan 报 race 在 `size()` | `size()` 读了非原子变量，要用原子加载 |
+
+---
+
+## 已实现 / 未实现（诚实对照）
+
+| 能力 | 状态 |
+|---|---|
+| SOME/IP 报文编解码（16 字节头、大端序、Length 语义） | ✅ |
+| 服务端方法路由（**服务级** Interface Version） | ⏳ M3.2.6 返工中 |
+| 客户端请求生命周期（Session/超时/匹配） | ✅ |
+| 事件订阅与发布 | ✅（API 待 M3.2.6 修正） |
+| 流式分帧（粘包/半包/长度损坏不可恢复） | ✅ |
+| TCP 上承载 SOME/IP | ⏳ M3.2.7 |
+| **UDP 传输 / 组播** | ❌ 未实现（M3.2.8） |
+| **SOME/IP-SD 服务发现** | ❌ 未实现（M3.2.9，目前只有 entry 解析） |
+| **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
+| **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
+| Wireshark 抓包验证 | ⏳ M3.2.7 |
+
+> ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「符合 SOME/IP over TCP 规范」「支持 4 字节对齐」——这三项目前都没有。
 
 ---
 

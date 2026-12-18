@@ -17,10 +17,7 @@
 //
 // 响应的 message_id 和 request_id 一律回显请求的值。
 //
-// 分工：
-//   本头文件（接口 + 契约）       已完成
-//   src/someip/service.cpp        待实现
-//   tests/test_someip_service.cpp 已完成，现在是红的
+// M3.2.2 已完成验收（104 checks）：方法路由、错误响应、异常隔离。
 
 #pragma once
 

@@ -20,10 +20,7 @@
 //   client  = 订阅者的 client_id（让客户端认出"这是给我的"）
 //   session = 0（事件不是请求-响应，用 0 明确区分）
 //
-// 分工：
-//   本头文件（接口 + 契约）    已完成
-//   src/someip/event.cpp       待实现
-//   tests/test_someip_event.cpp 已完成，现在是红的
+// M3.2.4 已完成验收（95 checks）：eventgroup 订阅表、连接断开清理、NOTIFICATION 生成。
 
 #pragma once
 

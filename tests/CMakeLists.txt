@@ -29,21 +29,21 @@ target_link_libraries(test_tcp_server PRIVATE gateway_net Threads::Threads)
 add_test(NAME net.tcp_server COMMAND test_tcp_server)
 
 add_executable(test_someip_message test_someip_message.cpp)
-target_link_libraries(test_someip_message PRIVATE gateway_someip Threads::Threads)
+target_link_libraries(test_someip_message PRIVATE gateway_someip)
 add_test(NAME someip.message COMMAND test_someip_message)
 
 add_executable(test_someip_service test_someip_service.cpp)
-target_link_libraries(test_someip_service PRIVATE gateway_someip Threads::Threads)
+target_link_libraries(test_someip_service PRIVATE gateway_someip)
 add_test(NAME someip.service COMMAND test_someip_service)
 
 add_executable(test_someip_client test_someip_client.cpp)
-target_link_libraries(test_someip_client PRIVATE gateway_someip Threads::Threads)
+target_link_libraries(test_someip_client PRIVATE gateway_someip)
 add_test(NAME someip.client COMMAND test_someip_client)
 
 add_executable(test_someip_event test_someip_event.cpp)
-target_link_libraries(test_someip_event PRIVATE gateway_someip Threads::Threads)
+target_link_libraries(test_someip_event PRIVATE gateway_someip)
 add_test(NAME someip.event COMMAND test_someip_event)
 
 add_executable(test_someip_framer test_someip_framer.cpp)
-target_link_libraries(test_someip_framer PRIVATE gateway_someip Threads::Threads)
+target_link_libraries(test_someip_framer PRIVATE gateway_someip)
 add_test(NAME someip.framer COMMAND test_someip_framer)
