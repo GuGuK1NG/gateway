@@ -1,0 +1,23 @@
+VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_: ECU Test
+
+BO_ 1000 EngineData: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383] "rpm" ECU
+ SG_ CoolantTemp : 16|8@1- (1,-40) [-40|215] "degC" ECU
+
+BO_ 1024 VehicleSpeed: 8 Test
+ SG_ WheelSpeed : 7|16@0+ (0.01,0) [0|250] "km/h" Test
+ SG_ BrakeActive : 20|1@1+ (1,0) [0|1] "" Test
+
+CM_ BO_ 1000 "Engine data frame";
+VAL_ 1000 CoolantTemp 0 "Cold" 1 "Warm";
+
+// 注意：同一帧内信号不能重叠。
+// WheelSpeed 的 7|16@0 占满 byte0..byte1，所以 BrakeActive 只能放 byte2 之后（这里用 bit20）。
+// 早期版本把它放在 bit0，与 WheelSpeed 重叠，置位时会把 WheelSpeed
+// 的高字节从 0x12 改成 0x13（期望 4660 实际得到 4916）。

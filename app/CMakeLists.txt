@@ -1,0 +1,2 @@
+add_executable(demo_can_gateway demo_can_gateway.cpp)
+target_link_libraries(demo_can_gateway PRIVATE gateway_can gateway_net Threads::Threads)

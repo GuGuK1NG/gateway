@@ -1,0 +1,19 @@
+{
+  "files.eol": "\n",
+  "files.encoding": "utf8",
+  "files.watcherExclude": {
+    "**/build*/**": true,
+    "**/.git/objects/**": true,
+    "**/compile_commands.json": true
+  },
+  "search.followSymlinks": false,
+  "cmake.buildDirectory": "/home/ggk/build/${buildType}",
+  "cmake.exportCompileCommandsFile": true,
+  "cmake.configureOnOpen": false,
+  "clangd.arguments": [
+    "--compile-commands-dir=/home/ggk/build/debug",
+    "--background-index",
+    "--clang-tidy"
+  ],
+  "C_Cpp.errorSquiggles": "disabled"
+}

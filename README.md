@@ -1,0 +1,253 @@
+# gateway
+
+RK3568 车载 CAN-以太网网关。当前进度：**M1.1 无锁队列（接口就绪，实现待填）**。
+
+---
+
+## 目录结构
+
+```
+gateway/
+├── CMakeLists.txt
+├── cmake/
+│   └── toolchain-aarch64.cmake     交叉编译配置
+├── include/gateway/base/
+│   └── spsc_queue.h                ← 你要实现的东西
+└── tests/
+    ├── check.h                     极简测试框架（不依赖 GTest）
+    ├── test_spsc_queue.cpp         ← 你的验收标准
+    └── CMakeLists.txt
+```
+
+---
+
+## 构建
+
+```bash
+cd /mnt/project/gateway
+
+# 本机构建（日常，x86_64）
+cmake -B ~/build/debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build ~/build/debug -j$(nproc)
+
+# 跑测试
+ctest --test-dir ~/build/debug --output-on-failure
+# 或直接跑，看更详细的输出
+~/build/debug/tests/test_spsc_queue
+
+# 交叉编译（上板前）
+cmake -B ~/build/arm \
+      -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/toolchain-aarch64.cmake \
+      -DCMAKE_BUILD_TYPE=Release
+cmake --build ~/build/arm -j$(nproc)
+```
+
+**注意构建目录在 `~/build/`，不在共享文件夹里**——hgfs 上编译慢 5–20 倍。
+
+### 线程检测（写无锁代码必跑）
+
+```bash
+cmake -B ~/build/tsan -DGATEWAY_SANITIZER=tsan -DCMAKE_BUILD_TYPE=Debug
+cmake --build ~/build/tsan -j$(nproc)
+~/build/tsan/tests/test_spsc_queue
+```
+
+TSan 不报 race 不等于写对了（TSan 看不到所有内存序问题），但报了 race 就一定有问题。
+
+---
+
+## 运行 demo（整条链路）
+
+```bash
+# 1. 建虚拟 CAN（只需一次，重启后要重建）
+sudo ./scripts/setup_vcan.sh
+
+# 2. 编译
+cmake -B ~/build/debug -S . && cmake --build ~/build/debug -j4
+
+# 3. 跑：内置模拟 ECU 发帧
+~/build/debug/app/demo_can_gateway \
+    --iface vcan0 --dbc tests/data/sample.dbc --simulate --duration 5
+```
+
+输出：
+
+```
+DBC 已加载: tests/data/sample.dbc（2 个报文）
+接口已打开: vcan0 (ifindex=3)
+采集线程已启动
+模拟 ECU 已启动（每 10 ms 发 2 帧）
+--------------------------------------------------------------
+  0x3E8 EngineSpeed=1165.00rpm CoolantTemp=-60.00degC
+[  1s] rx=198/s  total=198  decoded=198  unknown=0  dropped=0  q=2
+  0x400 WheelSpeed=19.80km/h BrakeActive=0.00
+[  2s] rx=200/s  total=398  decoded=398  unknown=0  dropped=0  q=4
+  0x400 WheelSpeed=39.80km/h BrakeActive=0.00
+[  3s] rx=204/s  total=602  decoded=602  unknown=0  dropped=0  q=2
+--------------------------------------------------------------
+总计: rx=800 delivered=800 dropped=0 wakeups=287 idle=1
+```
+
+**带 TCP 分发**（把解码结果推给多个客户端）：
+
+```bash
+~/build/debug/app/demo_can_gateway \
+    --iface vcan0 --dbc tests/data/sample.dbc --simulate --tcp-port 9000 &
+
+# 另开终端（可以开多个，每个都能收到）
+nc 127.0.0.1 9000
+```
+
+TCP 上每帧一行，格式固定（无前导/尾随空格、无换行）：
+
+```
+0x3E8 EngineSpeed=1165.00rpm CoolantTemp=-60.00degC
+0x400 WheelSpeed=19.80km/h BrakeActive=0.00
+```
+
+端到端测试：
+
+```bash
+python3 scripts/test_integration.py
+```
+
+**没有模拟器时**（自己用 cansend 发，最接近上板）：
+
+```bash
+~/build/debug/app/demo_can_gateway --iface vcan0 --dbc tests/data/sample.dbc --duration 10 &
+cansend vcan0 3E8#3412EC0000000000    # EngineSpeed=1165rpm CoolantTemp=-60
+cansend vcan0 400#1234000000000000    # WheelSpeed=46.6km/h
+```
+
+**上板后**（只改接口名，去掉 --simulate）：
+
+```bash
+./demo_can_gateway --iface can0 --dbc vehicle.dbc
+```
+
+### 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--iface <名>` | CAN 接口，默认 `vcan0`；上板改 `can0` |
+| `--dbc <路径>` | DBC 文件（必填） |
+| `--simulate` | 内置模拟 ECU，不需要第二节点 |
+| `--period <ms>` | 模拟器发帧周期，默认 10 |
+| `--sample-every <N>` | 每 N 帧打一次解码样例，默认 100 |
+| `--duration <秒>` | 运行时长，0 = 一直跑（Ctrl+C 停） |
+
+### 健康度指标
+
+| 字段 | 正常值 | 异常说明 |
+|---|---|---|
+| `rx/s` | ≈ 200（10ms 周期 × 2 帧） | 显著偏低 → 采集线程卡住或总线没数据 |
+| `decoded` | = `total` | 小于 total → 有未知 ID（DBC 不匹配） |
+| `dropped` | 0 | > 0 → 下游处理不过来，队列满 |
+| `q` | 0–10 | 持续接近 1024 → 消费端太慢 |
+
+---
+
+## 基准数据
+
+```bash
+cmake -B ~/build/release -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build ~/build/release -j4
+taskset -c 0,1 ~/build/release/bench/bench_spsc 50000000 5   # 5000万条 × 5 轮
+```
+
+**2026-12-13 实测**（4 vCPU VMware / 宿主 i7-13650HX / gcc 13.3 / `-O2` / 容量 1024 / 双线程绑 core0-core1）
+
+| 配置 | min | 中位数 | max | 波动 |
+|---|---|---|---|---|
+| `SpscQueue`（aligned_storage） | 116.2 | **119.5** | 124.3 | 6.8% |
+| `MutexRingQueue`（同结构 + mutex） | 5.63 | **5.70** | 5.76 | 2.2% |
+| 倍率 | | **21.0×** | | |
+
+同一份代码在宿主负载 1.23 时复测：SPSC 中位数掉到 105，波动 53%，倍率 17.9×。
+
+> **绝对数不可跨环境比较，倍率才是稳定指标**：多次测量得到 13×–21×，保守说法是「一个数量级以上」。
+
+### 存储方案的收益
+
+`std::optional<T>` 版 → `aligned_storage` + placement new 版：**59 → 119 Mops/s（≈2×）**。
+
+optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判断。这个提升是真的，不是测量噪声——两次独立测量都在 2 倍量级。
+
+### 测量纪律
+
+- 用 **5000 万条以上**，别用 1000 万（单次只跑 0.2 秒，噪声盖过信号）
+- 至少 5 轮，看 min/median/max 三者的差距
+- **波动 > 25% 的数字不能写进简历**——bench 会直接标 `← 噪声大，别用这个数`
+- 开测前看 `load average`：>1 说明有别的进程在抢 CPU（VSCode 的 cpptools、mysqld、redis 都算）
+- 真正可信的数字应该到 RK3568 板子上测——那才是目标平台
+
+---
+
+## 当前任务：M1.1 SpscQueue
+
+### 验收标准
+
+`test_spsc_queue` 全绿，**7 个用例**：
+
+| 用例 | 测什么 |
+|---|---|
+| `pop_on_empty` | 空队列 pop 失败，且不改 out |
+| `fifo_order` | 先进先出顺序不错 |
+| `capacity_boundary` | 能放满 Capacity 个，第 Capacity+1 个被拒 |
+| `wraparound` | 游标绕回后仍然正确 |
+| `non_trivial_type` | `std::string` 的构造/析构没写坏 |
+| `move_only_type` | `std::unique_ptr` 只能移动 |
+| `concurrent_single_producer_consumer` | 20 万条不丢、不乱序、不死锁 |
+
+### 契约（改接口前先读）
+
+完整契约在 `include/gateway/base/spsc_queue.h` 头部注释里。三条最容易违反的：
+
+1. **只能 1 生产者 1 消费者**。这不是 MPMC 队列。
+2. **`size()` 只是快照**，不能用来判断"有没有数据"，更不能用它同步。
+3. **`try_push` 失败不能覆盖旧元素**，`try_pop` 失败不能改 `out`。
+
+---
+
+## 思考题（实现前先想清楚，面试会问）
+
+1. 为什么 `Capacity` 必须是 2 的幂？如果允许任意容量、用 `%` 取模，会付出什么代价？
+2. 两个游标如果放在相邻内存会怎样？你打算怎么验证「确实发生了 false sharing」——用什么工具、看哪个指标？
+3. `head`/`tail` 之间的读写该用哪个 `memory_order`？为什么 producer 的 store 用 `release`、consumer 的 load 用 `acquire` 就够了？什么情况下**必须**用 `seq_cst`？
+4. 为什么 `size()` 在并发下只能是近似值？如果要求精确，要付什么代价？
+5. 队列析构时，缓冲区里还没被 pop 走的元素由谁析构？如果不管会怎样（用 `std::string` 试一次就知道）。
+6. 游标用什么类型？`uint32_t` 在什么情况下会溢出？溢出后队列会出什么错？
+
+---
+
+## 常见报错
+
+| 现象 | 原因 |
+|---|---|
+| `static assertion failed: Capacity 必须是 2 的幂` | 模板参数传了非 2 的幂 |
+| 测试卡住不动 | 生产者/消费者自旋死等；先看是不是满/空判定写反了 |
+| `double free` / `use-after-free` | 元素析构管了两遍：`push` 时没转移所有权，或 `pop` 时没销毁 |
+| TSan 报 race 在 `size()` | `size()` 读了非原子变量，要用原子加载 |
+
+---
+
+## 进度
+
+- [x] M0 环境（VM + VSCode Remote-SSH + 交叉工具链）
+- [x] **M1.1 SpscQueue**（160 checks 全绿 · TSan 零告警 · ≈120 Mops/s）
+- [x] **M1.1 MPMC 队列**（178 checks · TSan 零告警 · 4P4C 零丢失零重复）
+- [x] **M1.2 线程池**（486 checks · TSan 零告警 · 三种拒绝策略）
+- [x] **M2.1 SocketCan**（94 checks · vcan 收发/过滤/批量/扩展 ID）
+- [x] **M2.2 采集管线**（93 checks · TSan 零告警 · epoll + recvmmsg + 背压）
+- [x] **M2.3 DBC 解析**（74 checks · TSan/ASan 零告警 · Intel/Motorola/符号扩展）
+- [x] **M3.1 TCP 网络层**（89 checks · TSan 零告警 · 粘包/半包/背压/超长帧/慢客户端）
+- [x] **整合：CAN → 解码 → TCP 分发**（端到端 3 场景）
+- [ ] **M3.2 SOME/IP**（当前）
+  - [x] **M3.2.1 报文编解码**（207 checks · TSan 零告警 · 大端序/边界检查/四类解码错误）
+  - [x] **M3.2.2 服务端方法分发**（104 checks · 路由/错误响应/异常隔离）
+  - [x] **M3.2.3 客户端请求管理**（141 checks · Session 回绕/超时/响应匹配）
+  - [x] **M3.2.4 事件订阅与发布**（95 checks · eventgroup 订阅表/连接断开清理/NOTIFICATION 生成）
+  - [x] **M3.2.5 SOME/IP 流式分帧**（106 checks · 粘包/半包/长度损坏不可恢复）
+  - [ ] **M3.2.6 整合：TcpServer Raw 模式 + demo + Wireshark**（下一步）
+- [ ] M4 可靠性
+- [ ] M5 性能调优与报告
