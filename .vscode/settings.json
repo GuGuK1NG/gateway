@@ -15,5 +15,5 @@
     "--background-index",
     "--clang-tidy"
   ],
-  "C_Cpp.errorSquiggles": "disabled"
+  "C_Cpp.errorSquiggles": "enabled"
 }

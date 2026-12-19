@@ -1,183 +1,202 @@
-// SOME/IP 服务端方法分发的实现
+// SOME/IP 服务端实现（M3.2.6a 返工：服务级 Interface Version）
 //
-// ===========================================================================
-// M3.2.2 实现：服务端方法分发（已验收，104 checks）
+// 契约见 include/gateway/someip/service.h 与 M3.2.6_协议层返工讨论.md §2。
+//
+// 路由判定顺序（不可变）：
+//   ① 报文类型分流
+//   ② 服务表：无此 Service ID                        -> UnknownService
+//   ③ 版本比对：services_[svc] != interface_version  -> WrongInterfaceVersion
+//   ④ 方法表：无此 MessageId                         -> UnknownMethod
+//   ⑤ 调用 handler
+//
+// 统计口径（严格按 service.h 的 Stats 注释）：
+//   requests         所有收到的 REQUEST，**含路由失败的**，在路由之前就 +1
+//   responses        所有发出的 RESPONSE 与 ERROR，**成功的也算**
+//   errors           其中 type == ERROR 的（业务返回 NotOk 走 RESPONSE，不计）
+//   no_return        所有收到的 REQUEST_NO_RETURN
+//   no_return_errors 其中**校验失败**的子集（handler 抛异常不算，那是执行失败）
+//   ignored          非 REQUEST / 非 no-return 的其它类型
+//
+// M3.2.2 已验收（104 checks）；M3.2.6a 返工为服务级版本。
 
 #include "gateway/someip/service.h"
-namespace gateway::someip
-{
-    [[maybe_unused]] Message make_error(const gateway::someip::Message &req, gateway::someip::ReturnCode code) noexcept
-    {
-        gateway::someip::Message resp;
-        resp.header.message_id = req.header.message_id;
-        resp.header.request_id = req.header.request_id;
-        resp.header.protocol_version = req.header.protocol_version;
-        resp.header.interface_version = req.header.interface_version;
-        resp.header.message_type = gateway::someip::MessageType::Error;
-        resp.header.return_code = code;
-        return resp;
-    }
+
+namespace gateway::someip {
+
+namespace {
+
+// 内部工具：构造错误响应。
+// 契约：message_id / request_id / protocol_version / interface_version
+//       全部回显请求的值；message_type = Error；payload 为空。
+Message make_error(const Message &request, ReturnCode code) {
+    Message resp;
+    resp.header.message_id = request.header.message_id;
+    resp.header.request_id = request.header.request_id;
+    resp.header.protocol_version = request.header.protocol_version;
+    resp.header.interface_version = request.header.interface_version;
+    resp.header.message_type = MessageType::Error;
+    resp.header.return_code = code;
+    return resp;
 }
-namespace gateway::someip
-{
 
-    // ---------------------------------------------------------------------------
-    //  注册 / 注销
-    // ---------------------------------------------------------------------------
+// 内部工具：成功响应。
+// 契约与 make_error 相同，只是类型是 Response、返回码与 payload 来自 handler。
+Message make_response(const Message &request, const MethodResult &result) {
+    Message resp;
+    resp.header.message_id = request.header.message_id;
+    resp.header.request_id = request.header.request_id;
+    resp.header.protocol_version = request.header.protocol_version;
+    resp.header.interface_version = request.header.interface_version;
+    resp.header.message_type = MessageType::Response;
+    resp.header.return_code = result.code;
+    resp.payload = result.payload;
+    return resp;
+}
 
-    bool ServiceServer::register_method(MessageId id, std::uint8_t interface_version,
-                                        MethodHandler handler)
-    {
-        // TODO:
-        //   1. handler 为空 -> 返回 false
-        //      （std::function 判空：直接 if (!handler)）
-        //   2. methods_ 里已经有 id.value() -> 返回 false，且不覆盖
-        //   3. 否则插入 {id.value(), Entry{interface_version, std::move(handler)}}
-        //      （记得 #include <utility> 才能用 std::move）
-        //   4. 返回 true
-        if (!handler)
-        {
-            return false;
-        }
-        if (methods_.find(id.value()) != methods_.end())
-        {
-            return false;
-        }
-        methods_.emplace(id.value(), Entry{interface_version, std::move(handler)});
-        return true;
-    }
+}  // namespace
 
-    bool ServiceServer::unregister_method(MessageId id)
-    {
-        // TODO: methods_.erase(id.value()) 返回删除的元素个数
-        if (methods_.erase(id.value()) > 0)
-        {
-            return true;
-        }
+// ---------------------------------------------------------------------------
+//  服务注册
+// ---------------------------------------------------------------------------
+
+bool ServiceServer::register_service(std::uint16_t service,
+                                     std::uint8_t interface_version) {
+    // 保留服务不可注册；已存在的服务无论版本异同都拒绝（版本不可变）。
+    if (service == kReservedServiceId) {
         return false;
     }
-
-    std::size_t ServiceServer::method_count() const noexcept
-    {
-        // TODO: return methods_.size();
-        return methods_.size();
+    if (services_.find(service) != services_.end()) {
+        return false;
     }
+    services_.emplace(service, interface_version);
+    return true;
+}
 
-    // ---------------------------------------------------------------------------
-    //  处理
-    // ---------------------------------------------------------------------------
+std::optional<std::uint8_t> ServiceServer::service_version(std::uint16_t service) const noexcept {
+    const auto it = services_.find(service);
+    if (it == services_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
 
-    std::optional<Message> ServiceServer::handle(const Message &request)
-    {
-        // TODO: 按这个结构写
-        //
-        // ① 按报文类型分流
-        //    const auto type = request.header.message_type;
-        //
-        //    if (type == MessageType::RequestNoReturn) {
-        //        ++stats_.no_return;
-        //        找到 handler 就调用（异常要吞掉），但无论如何返回 std::nullopt
-        //        （注意：不需要回包，所以不需要构造响应）
-        //    }
-        //
-        //    if (type != MessageType::Request) {
-        //        ++stats_.ignored;
-        //        return std::nullopt;      // NOTIFICATION / RESPONSE / ERROR / TP_*
-        //    }
-        //
-        // ② REQUEST 的路径
-        //    ++stats_.requests;
-        //
-        //    const auto key = request.header.message_id.value();
-        //    const auto it = methods_.find(key);
-        //
-        //    路由失败分三种（见头文件里的判定顺序）：
-        //      服务不存在     -> ERROR + UnknownService
-        //      方法不存在     -> ERROR + UnknownMethod
-        //      版本不符       -> ERROR + WrongInterfaceVersion
-        //    然后用 request.header 的 message_id / request_id 回显构造响应。
-        //
-        // ③ 路由成功
-        //    try {
-        //        auto result = it->second.handler(request.payload);
-        //        ++stats_.responses;
-        //        构造 RESPONSE(0x80)，return_code = result.code，payload = result.payload
-        //    } catch (...) {
-        //        ++stats_.responses;
-        //        ++stats_.errors;
-        //        构造 ERROR(0x81)，return_code = NotOk，payload 空
-        //    }
-        //
-        // ④ 建议写一个内部小工具构造错误响应，避免三处重复：
-        //    Message make_error(const Message& req, ReturnCode code);
-        const auto type = request.header.message_type;
-        if (type == MessageType::RequestNoReturn)
-        {
-            ++stats_.no_return;
-            auto it = methods_.find(request.header.message_id.value());
-            if (it != methods_.end())
-            {
-                try
-                {
-                    it->second.handler(request.payload);
-                }
-                catch (...)
-                {
-                    // Ignore exceptions
-                    make_error(request, ReturnCode::NotOk);
-                }
-            }
+std::size_t ServiceServer::service_count() const noexcept {
+    return services_.size();
+}
+
+// ---------------------------------------------------------------------------
+//  方法注册
+// ---------------------------------------------------------------------------
+
+bool ServiceServer::register_method(std::uint16_t service, std::uint16_t member,
+                                    MethodHandler handler) {
+    // 服务必须已注册（顺序在保留服务检查之前也无所谓：0xFFFF 永远注册不进来）
+    if (services_.find(service) == services_.end()) {
+        return false;
+    }
+    if (service == kReservedServiceId) {
+        return false;
+    }
+    if (!handler) {
+        return false;
+    }
+    const std::uint32_t key = MessageId{service, member}.value();
+    if (methods_.find(key) != methods_.end()) {
+        return false;
+    }
+    methods_.emplace(key, std::move(handler));
+    return true;
+}
+
+bool ServiceServer::unregister_method(std::uint16_t service, std::uint16_t member) {
+    const std::uint32_t key = MessageId{service, member}.value();
+    return methods_.erase(key) > 0;
+}
+
+std::size_t ServiceServer::method_count() const noexcept {
+    return methods_.size();
+}
+
+// ---------------------------------------------------------------------------
+//  处理
+// ---------------------------------------------------------------------------
+
+std::optional<Message> ServiceServer::handle(const Message &request) {
+    const MessageType type = request.header.message_type;
+
+    // 四步路由的公共部分：找到 handler 就返回它的指针，否则把错误码写进 fail。
+    // 这样 REQUEST 和 REQUEST_NO_RETURN 两条路径共用同一套判定，不会分叉。
+    const MethodHandler *found = nullptr;
+    ReturnCode fail = ReturnCode::Ok;
+
+    const auto route = [&]() {
+        const std::uint16_t svc = request.header.message_id.service;
+
+        const auto sit = services_.find(svc);
+        if (sit == services_.end()) {
+            fail = ReturnCode::UnknownService;
+            return;
+        }
+        if (sit->second != request.header.interface_version) {
+            fail = ReturnCode::WrongInterfaceVersion;
+            return;
+        }
+        const std::uint32_t key =
+            MessageId{svc, request.header.message_id.member}.value();
+        const auto mit = methods_.find(key);
+        if (mit == methods_.end()) {
+            fail = ReturnCode::UnknownMethod;
+            return;
+        }
+        found = &mit->second;
+    };
+
+    // ---- ① REQUEST_NO_RETURN：要执行，但不回包 ----
+    if (type == MessageType::RequestNoReturn) {
+        ++stats_.no_return;
+        route();
+        if (found == nullptr) {
+            // 校验失败：既不执行也不回包，但要让调用方能看见
+            ++stats_.no_return_errors;
             return std::nullopt;
         }
-        if (type != MessageType::Request)
-        {
-            ++stats_.ignored;
-            return std::nullopt;
+        try {
+            (*found)(request.payload);
+        } catch (...) {
+            // 无法回包，静默吞掉。注意：这是**执行**失败，不是校验失败，
+            // 所以不动 no_return_errors。
         }
-        ++stats_.requests;
-        const auto key = request.header.message_id.value();
-        const auto it = methods_.find(key);
-        Message resp;
-        if (it == methods_.end())
-        {
-            bool service_exists = false;
-            for (const auto &kv : methods_)
-            {
-                if (MessageId::from_value(kv.first).service == request.header.message_id.service)
-                {
-                    service_exists = true;
-                    break;
-                }
-            }
-            ++stats_.responses;
-            ++stats_.errors;
-            return make_error(request, service_exists ? ReturnCode::UnknownMethod : ReturnCode::UnknownService);
-        }
-        if (it->second.interface_version != request.header.interface_version)
-        {
-            ++stats_.responses;
-            ++stats_.errors;
-            return make_error(request, ReturnCode::WrongInterfaceVersion);
-        }
-        MethodResult result;
-        try
-        {
-            result = it->second.handler(request.payload);
-            ++stats_.responses;
-            resp.header.message_id = request.header.message_id;
-            resp.header.request_id = request.header.request_id;
-            resp.header.protocol_version = request.header.protocol_version;
-            resp.header.interface_version = request.header.interface_version;
-            resp.header.message_type = MessageType::Response;
-            resp.header.return_code = result.code;
-            resp.payload = std::move(result.payload);
-            return resp;
-        }
-        catch (...)
-        {
-            ++stats_.responses;
-            ++stats_.errors;
-            return make_error(request, ReturnCode::NotOk);
-        }
+        return std::nullopt;
     }
-} // namespace gateway::someip
+
+    // ---- ② 其它非 REQUEST 类型：忽略 ----
+    // 这一支必须在 no-return 之后，否则 REQUEST_NO_RETURN 会被误当成"忽略"。
+    if (type != MessageType::Request) {
+        ++stats_.ignored;
+        return std::nullopt;
+    }
+
+    // ---- ③ REQUEST：先记账再路由（失败也要计入 requests） ----
+    ++stats_.requests;
+    route();
+    if (found == nullptr) {
+        ++stats_.responses;
+        ++stats_.errors;
+        return make_error(request, fail);
+    }
+
+    // ---- ④ 调用 handler：这是唯一一处调用，且只调用一次 ----
+    try {
+        const MethodResult result = (*found)(request.payload);
+        ++stats_.responses;
+        return make_response(request, result);
+    } catch (...) {
+        // 业务代码可以抛任何东西（包括 int），必须全部兜住，
+        // 否则异常会穿进 TCP IO 线程，一个业务 bug 炸掉整个网关。
+        ++stats_.responses;
+        ++stats_.errors;
+        return make_error(request, ReturnCode::NotOk);
+    }
+}
+
+}  // namespace gateway::someip

@@ -1,23 +1,30 @@
-// SOME/IP 服务端：方法分发
+// SOME/IP 服务端：服务注册与方法路由
 //
-// 职责：收到一个解码后的 Message，按 MessageId 找到注册的 handler，
-//       调用它，生成 RESPONSE 或 ERROR。
+// 核心模型（M3.2.6 返工后）：
 //
-// 本文件不涉及任何 socket / 线程操作——纯逻辑，便于单元测试。
+//   服务表  services_ : Service ID (uint16) -> Interface Version (uint8)
+//   方法表  methods_  : Message ID (uint32) -> MethodHandler
 //
-// 报文类型的处理约定：
+// 为什么两张表：Interface Version 是**服务级**主版本号，一个 Service ID 只有一个。
+// 结构上就不可能表达"同一服务两个版本"这个错误状态。
 //
-//   收到的类型              行为                      返回
-//   ---------------------  -----------------------  ----------------
-//   REQUEST                调 handler，回包           Message
-//   REQUEST_NO_RETURN      调 handler，不回包         nullopt
-//   NOTIFICATION           忽略                      nullopt
-//   RESPONSE / ERROR       忽略                      nullopt
-//   TP_*                   忽略                      nullopt
+// 路由判定顺序（顺序不可变）：
 //
-// 响应的 message_id 和 request_id 一律回显请求的值。
+//   ① 报文类型分流
+//   ② 服务表：无此 Service ID                        -> UnknownService
+//   ③ 版本比对：services_[svc] != interface_version  -> WrongInterfaceVersion
+//   ④ 方法表：无此 MessageId                         -> UnknownMethod
+//   ⑤ 调用 handler
 //
-// M3.2.2 已完成验收（104 checks）：方法路由、错误响应、异常隔离。
+// 版本检查必须在方法检查之前：客户说的版本不对，整个对话就不成立，
+// 不该继续看它想调哪个方法。反序会让错误码指向错误的原因。
+//
+// 注：规范未规定这三个错误码的优先级。本实现与 vsomeip 一致——
+//     这是**实现选择**，不是规范强制。
+//
+// 本文件不涉及 socket / 线程。单线程调用。
+//
+// M3.2.2 已验收（104 checks）；M3.2.6a 返工为服务级版本。
 
 #pragma once
 
@@ -32,6 +39,9 @@
 
 namespace gateway::someip {
 
+/// 保留服务 ID。SD / Magic Cookie 占用，不属于业务服务表。
+inline constexpr std::uint16_t kReservedServiceId = 0xFFFF;
+
 // ---------------------------------------------------------------------------
 //  方法处理结果
 // ---------------------------------------------------------------------------
@@ -45,7 +55,7 @@ struct MethodResult {
 //
 // 契约：
 //   - 参数是请求的 payload，可能是空的
-//   - 返回 MethodResult：code == Ok 表示成功；其他表示业务失败
+//   - 返回 MethodResult：code == Ok 表示成功；其他表示**业务**失败
 //   - 允许抛异常：handle() 会捕获并转成 ERROR + NotOk，
 //     异常绝不会穿出 handle()
 using MethodHandler = std::function<MethodResult(const std::vector<std::uint8_t>&)>;
@@ -54,76 +64,83 @@ using MethodHandler = std::function<MethodResult(const std::vector<std::uint8_t>
 //  服务端
 // ---------------------------------------------------------------------------
 
-// 非线程安全：约定注册在启动阶段完成，调用在单一线程内进行。
-// 若将来需要多线程，正确做法是每个线程一个实例，或在外部加锁——
-// 而不是在这里默默加一把锁（那样会让「注册与调用并发」的语义依然模糊）。
 class ServiceServer {
 public:
     ServiceServer() = default;
 
-    // ---- 注册 ----
+    // ---- 服务（版本是服务级） ----
 
-    // 注册一个方法。
+    // 登记一个服务的接口版本。
     //
-    //   id                服务 ID + 方法 ID
-    //   interface_version 该服务实现的版本号，收到请求时会比对
-    //   handler           处理函数
+    // 返回 false 的情况（且不修改任何状态）：
+    //   - service == kReservedServiceId（保留服务不可注册）
+    //   - 该 Service ID 已存在（**无论版本是否相同**）
     //
-    // 返回 false 的情况（且不覆盖已注册的 handler）：
-    //   - id 已经注册过
-    //   - handler 为空（std::function 未持有可调用对象）
-    bool register_method(MessageId id, std::uint8_t interface_version,
+    // 为什么不允许改版本：改版本意味着接口格式变了，已建立的关系全部失效。
+    // 真实场景这是"重启服务"，不是"改个数字"。
+    bool register_service(std::uint16_t service, std::uint8_t interface_version);
+
+    // 查询服务版本；未注册返回 nullopt
+    std::optional<std::uint8_t> service_version(std::uint16_t service) const noexcept;
+
+    // 已注册服务数
+    std::size_t service_count() const noexcept;
+
+    // ---- 方法 ----
+
+    // 在**已注册**的服务下登记一个方法。
+    //
+    // 返回 false 的情况（且不修改任何状态）：
+    //   - service 未 register_service
+    //   - service == kReservedServiceId
+    //   - MessageId（service + member）已存在
+    //   - handler 为空
+    bool register_method(std::uint16_t service, std::uint16_t member,
                          MethodHandler handler);
 
-    // 注销；不存在返回 false
-    bool unregister_method(MessageId id);
+    // 注销方法；不存在返回 false。**不影响服务是否存在的状态。**
+    bool unregister_method(std::uint16_t service, std::uint16_t member);
 
-    // 已注册的方法数量
+    // 已注册方法数
     std::size_t method_count() const noexcept;
 
     // ---- 处理 ----
 
     // 处理一个入站报文。
     //
-    // 返回 std::nullopt：不需要回包（见文件开头的表格）
+    // 返回 std::nullopt：不需要回包
+    //   - REQUEST_NO_RETURN（无论校验是否通过）
+    //   - NOTIFICATION / RESPONSE / ERROR / TP_*（被忽略）
+    //
     // 返回 Message：
     //   REQUEST + 路由成功     -> RESPONSE(0x80)，return_code 来自 handler
-    //   REQUEST + 服务不存在   -> ERROR(0x81)，return_code = UnknownService
-    //   REQUEST + 方法不存在   -> ERROR(0x81)，return_code = UnknownMethod
-    //   REQUEST + 版本不符     -> ERROR(0x81)，return_code = WrongInterfaceVersion
-    //   handler 抛异常         -> ERROR(0x81)，return_code = NotOk
+    //   REQUEST + 服务不存在   -> ERROR(0x81) + UnknownService
+    //   REQUEST + 版本不符     -> ERROR(0x81) + WrongInterfaceVersion
+    //   REQUEST + 方法不存在   -> ERROR(0x81) + UnknownMethod
+    //   handler 抛异常         -> ERROR(0x81) + NotOk
     //
-    // 路由判定顺序：先查 MessageId 是否存在（不存在 -> UnknownService），
-    // 再比对 interface_version（不符 -> WrongInterfaceVersion）。
-    //
-    // 两种失败如何区分「服务不存在」和「方法不存在」：
-    //   本实现按 Service ID 判断——同一个 Service ID 下注册过任何方法，
-    //   就认为服务存在，此时该 MessageId 查不到 -> UnknownMethod；
-    //   该 Service ID 一个方法都没注册 -> UnknownService。
+    // 响应的 message_id / request_id / protocol_version / interface_version
+    // **一律回显请求的值**。
     std::optional<Message> handle(const Message& request);
 
     // ---- 统计 ----
 
+    // 每个字段的"含不含失败"必须严格遵守：
     struct Stats {
-        std::uint64_t requests = 0;     // 收到并处理的 REQUEST
-        std::uint64_t responses = 0;    // 回出去的 RESPONSE / ERROR 总数
-        std::uint64_t errors = 0;       // 其中 type == ERROR 的数量
-        std::uint64_t no_return = 0;    // REQUEST_NO_RETURN 数量
-        std::uint64_t ignored = 0;      // 被忽略的其他类型数量
+        std::uint64_t requests = 0;         // 所有收到的 REQUEST（**含路由失败的**）
+        std::uint64_t responses = 0;        // 所有发出的 RESPONSE 与 ERROR
+        std::uint64_t errors = 0;           // responses 中 type == ERROR 的
+        std::uint64_t no_return = 0;        // 所有收到的 REQUEST_NO_RETURN
+        std::uint64_t no_return_errors = 0; // no_return 中**校验失败**的子集
+        std::uint64_t ignored = 0;          // 非 REQUEST / 非 no-return 的其它类型
     };
 
     Stats stats() const noexcept { return stats_; }
-
     void reset_stats() noexcept { stats_ = Stats{}; }
 
 private:
-    struct Entry {
-        std::uint8_t interface_version = 0;
-        MethodHandler handler;
-    };
-
-    // key = MessageId::value()，用 map 保证遍历顺序稳定
-    std::map<std::uint32_t, Entry> methods_;
+    std::map<std::uint16_t, std::uint8_t> services_;
+    std::map<std::uint32_t, MethodHandler> methods_;
     Stats stats_{};
 };
 
