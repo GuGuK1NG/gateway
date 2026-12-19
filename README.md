@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2 SOME/IP（协议层返工中）**。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.6 协议层返工完成，下一步 M3.2.7 整合**。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。已完成/未完成能力见文末「已实现矩阵」。
 
@@ -214,13 +214,14 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | 能力 | 状态 |
 |---|---|
 | SOME/IP 报文编解码（16 字节头、大端序、Length 语义） | ✅ |
-| 服务端方法路由（**服务级** Interface Version） | ⏳ M3.2.6 返工中 |
+| 服务端方法路由（**服务级** Interface Version） | ✅ |
 | 客户端请求生命周期（Session/超时/匹配） | ✅ |
-| 事件订阅与发布 | ✅（API 待 M3.2.6 修正） |
+| 事件订阅与发布（三元组订阅键、Client ID=0、服务级版本） | ✅ |
 | 流式分帧（粘包/半包/长度损坏不可恢复） | ✅ |
+| SOME/IP-SD 报文解析（两种 Entry 分流） | ✅（状态机待 M3.2.9） |
 | TCP 上承载 SOME/IP | ⏳ M3.2.7 |
 | **UDP 传输 / 组播** | ❌ 未实现（M3.2.8） |
-| **SOME/IP-SD 服务发现** | ❌ 未实现（M3.2.9，目前只有 entry 解析） |
+| **SOME/IP-SD 服务发现（Offer/Find/订阅状态机）** | ❌ 未实现（M3.2.9） |
 | **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
 | **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
 | Wireshark 抓包验证 | ⏳ M3.2.7 |
@@ -241,11 +242,12 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 - [x] **M3.1 TCP 网络层**（89 checks · TSan 零告警 · 粘包/半包/背压/超长帧/慢客户端）
 - [x] **整合：CAN → 解码 → TCP 分发**（端到端 3 场景）
 - [ ] **M3.2 SOME/IP**（当前）
-  - [x] **M3.2.1 报文编解码**（207 checks · TSan 零告警 · 大端序/边界检查/四类解码错误）
-  - [x] **M3.2.2 服务端方法分发**（104 checks · 路由/错误响应/异常隔离）
+  - [x] **M3.2.1 报文编解码**（207 checks · ASan/UBSan 零告警 · 大端序/边界检查/四类解码错误）
+  - [x] **M3.2.2 服务端方法分发**（172 checks · **服务级** Interface Version · 四步路由/异常隔离）〔6a 返工〕
   - [x] **M3.2.3 客户端请求管理**（141 checks · Session 回绕/超时/响应匹配）
-  - [x] **M3.2.4 事件订阅与发布**（95 checks · eventgroup 订阅表/连接断开清理/NOTIFICATION 生成）
+  - [x] **M3.2.4 事件订阅与发布**（174 checks · 三元组订阅键 / Client ID=0 / 服务级版本）〔6c 返工〕
   - [x] **M3.2.5 SOME/IP 流式分帧**（106 checks · 粘包/半包/长度损坏不可恢复）
-  - [ ] **M3.2.6 整合：TcpServer Raw 模式 + demo + Wireshark**（下一步）
+  - [x] **M3.2.6b SOME/IP-SD 解析**（269 checks · 两种 Entry 分流 / 金标 / 四类错误 / 截断扫描）
+  - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（下一步）
 - [ ] M4 可靠性
 - [ ] M5 性能调优与报告

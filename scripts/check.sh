@@ -40,7 +40,7 @@ fi
 echo
 echo "[2] 门面表述"
 # ---------------------------------------------------------------------------
-STALE=$(grep -rn "测试是红的\|接口就绪，实现待填\|恒返回 false\|TODO 桩" \
+STALE=$(grep -rn "测试是红的\|接口就绪，实现待填\|TODO 桩\|待实现" \
         gateway/include gateway/src gateway/README.md 2>/dev/null | head -n 5)
 if [ -n "$STALE" ]; then
     bad "残留过时表述（会让人以为项目没跑通）："

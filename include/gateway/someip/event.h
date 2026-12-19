@@ -1,150 +1,188 @@
-// SOME/IP 事件订阅与发布
+// SOME/IP 事件发布：订阅表 + NOTIFICATION 生成
 //
-// 职责：
-//   1. 维护 eventgroup -> 订阅者（连接 + SOME/IP Client ID）的订阅表
-//   2. 维护 event(MessageId) -> eventgroup 的归属关系
-//   3. 发布事件时，为每个订阅者生成一份 NOTIFICATION 报文
+// ===========================================================================
+//  M3.2.6c 返工要点（相对旧版）
+// ===========================================================================
 //
-// 本文件不涉及任何 socket 操作：publish() 只返回「该发给谁、发什么」，
-// 具体发送由传输层（M3.2.5）负责。
+//  1. **NOTIFICATION 的 Client ID 必须是 0x0000**
+//     规范 SWS_CM_10291：事件报文不使用 Client ID。
+//     旧版把"订阅者的 client_id"写进这个字段——是错的，Wireshark 一抓就露。
+//     因此 subscribe() 不再需要 client_id 参数：它唯一的用途就是填这个字段。
+//     Session ID 恒为 0x0000（inactive session handling）。
 //
-// 三层结构：
+//  2. **订阅键带 service / instance**
+//     eventgroup 是"某服务某实例的" eventgroup。只按一个 uint16 作键时，
+//     服务 A 与服务 B 用同一个 group ID 会互相串台，而且是静默的。
 //
-//   event (MessageId) ──属于──► eventgroup (uint16)
-//                                     ▲
-//                                     │ 订阅
-//                               connection (uint64)
-//                               + client_id (uint16)
+//  3. **接口版本按服务绑定，不是按事件绑定**
+//     一个 Service ID 只有一个 Interface Version。若允许逐事件绑版本，
+//     同一服务的两个事件就可能带不同版本——和旧的"版本绑方法"是同一个病。
 //
-// NOTIFICATION 的 request_id 约定：
-//   client  = 订阅者的 client_id（让客户端认出"这是给我的"）
-//   session = 0（事件不是请求-响应，用 0 明确区分）
+//  4. **对端标识用 base::PeerId，不是裸 uint64**
+//     TCP 与 UDP 的对端要能统一指代，且 PeerId 定义在 base/ 层，
+//     本文件因此不会反向依赖 net/（见 ARCHITECTURE.md §1）。
 //
-// M3.2.4 已完成验收（95 checks）：eventgroup 订阅表、连接断开清理、NOTIFICATION 生成。
+// 依赖：只依赖 base 与 message。**不得 include net/ 或 can/**。
+// 线程：单线程调用，非线程安全。运行期状态由 core 独占（见 ARCHITECTURE.md §2）。
 
 #pragma once
 
+#include "gateway/base/peer_id.h"
 #include "gateway/someip/message.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace gateway::someip {
 
 // ---------------------------------------------------------------------------
-//  SubscribeEventgroup 的固定 Message ID
+//  订阅键
 // ---------------------------------------------------------------------------
-
-inline constexpr std::uint16_t kSubscribeEventgroupService = 0xFFFF;
-inline constexpr std::uint16_t kSubscribeEventgroupMethod = 0x0001;
-
-/// 订阅请求的 MessageId
-inline constexpr MessageId kSubscribeEventgroupId{kSubscribeEventgroupService,
-                                                  kSubscribeEventgroupMethod};
-
-// 从 SubscribeEventgroup 请求的 payload 里取出 Eventgroup ID。
 //
-// payload 布局（Eventgroup Entry）：
-//   偏移 0..1   Eventgroup ID
-//   偏移 2..4   TTL（秒，0xFFFFFF = 永久）
-//   偏移 5      Reserved
-//   偏移 6..    Option Arrays
+// 语义：订阅"服务 service 的实例 instance 上的 eventgroup 组"。
 //
-// payload 不足 2 字节 -> 返回 std::nullopt
-std::optional<std::uint16_t> parse_subscribe_eventgroup(
-    const std::vector<std::uint8_t>& payload) noexcept;
+// 比较键顺序固定为 (service, instance, eventgroup)——写进 operator<，
+// 保证不同实现下订阅表的遍历顺序一致（否则"按 PeerId 升序投递"的测试会飘）。
+struct SubscriptionKey {
+    std::uint16_t service = 0;
+    std::uint16_t instance = 0;
+    std::uint16_t eventgroup = 0;
+};
+
+bool operator<(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept;
+bool operator==(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept;
+bool operator!=(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept;
 
 // ---------------------------------------------------------------------------
 //  事件发布器
 // ---------------------------------------------------------------------------
 
-// 非线程安全：约定单线程调用。
 class EventPublisher {
 public:
-    EventPublisher() = default;
+    struct Options {
+        /// 本端实例 ID。bind_service 时写入服务绑定，并随每个事件绑定携带。
+        /// 禁止 0xFFFF（那是 FindService 的通配语义，不属于发布端）。
+        std::uint16_t local_instance = 1;
+    };
 
-    // ---- 事件归属 ----
+    EventPublisher() : EventPublisher(Options{}) {}
+    explicit EventPublisher(Options options);
 
-    // 把一个事件绑定到某个 eventgroup。
-    // 重复绑定同一个事件：以最后一次为准，返回 true。
+    // ---- 服务级绑定 ----
+
+    // 绑定一个服务的接口版本。
+    //
+    // 返回 false（且不修改状态）：
+    //   - service == 0xFFFF（保留服务）
+    //   - 该 Service ID 已绑定（**无论版本是否相同**）
+    //   - options.local_instance == 0xFFFF 或 0x0000
+    bool bind_service(std::uint16_t service, std::uint8_t interface_version);
+
+    std::optional<std::uint8_t> service_version(std::uint16_t service) const noexcept;
+    std::size_t service_count() const noexcept;
+
+    // ---- 事件绑定 ----
+
+    // 把一个事件绑到它所属服务的某个 eventgroup。
+    //
+    // 返回 false（且不修改状态）：
+    //   - 该事件的 service 未 bind_service
+    //   - 该事件已绑过（改绑不允许，先 unbind_event）
+    //
+    // 成功时记录 (instance, eventgroup)，instance 取服务绑定的值。
     bool bind_event(MessageId event, std::uint16_t eventgroup);
 
-    // 解除绑定；未绑定过返回 false
+    // 解除事件绑定。不存在返回 false。
+    // **不删除服务绑定**——否则"全部解绑再重绑新版本"就绕过了版本不可变的不变量。
     bool unbind_event(MessageId event);
 
-    // 查询事件属于哪个组；未绑定返回 nullopt
-    std::optional<std::uint16_t> eventgroup_of(MessageId event) const noexcept;
+    // 返回 {instance, eventgroup}；未绑定返回 nullopt。
+    std::optional<std::pair<std::uint16_t, std::uint16_t>>
+    eventgroup_of(MessageId event) const noexcept;
 
     // ---- 订阅 ----
 
-    // 订阅。幂等：已经订阅过也返回 true，且不重复计数。
-    bool subscribe(std::uint64_t connection, std::uint16_t client_id,
-                   std::uint16_t eventgroup);
+    // 登记 peer 对 key 的订阅。
+    //
+    // 返回 false（且不修改状态）：
+    //   - peer 不是合法 PeerId（未编码传输类型 / 等于 kInvalidPeerId）
+    //   - key.instance == 0xFFFF（通配只属于 FindService，订阅必须具体）
+    //   - key.service 未 bind_service（不能订阅未发布的服务）
+    //
+    // 幂等：同一 (peer, key) 重复订阅返回 true，订阅总数不变。
+    bool subscribe(base::PeerId peer, const SubscriptionKey &key);
 
-    // 退订；不存在返回 false
-    bool unsubscribe(std::uint64_t connection, std::uint16_t eventgroup);
+    // 取消订阅。不存在返回 false。
+    bool unsubscribe(base::PeerId peer, const SubscriptionKey &key);
 
-    // 清理某个连接的全部订阅（连接断开时调用）。
-    // 返回被清理的订阅条数。
-    std::size_t unsubscribe_all(std::uint64_t connection);
+    // 清空该 peer 的所有订阅，返回被清除的条数。
+    std::size_t unsubscribe_all(base::PeerId peer);
 
-    bool is_subscribed(std::uint64_t connection, std::uint16_t eventgroup) const noexcept;
+    bool is_subscribed(base::PeerId peer, const SubscriptionKey &key) const noexcept;
 
-    // 某个组当前的订阅者数量
-    std::size_t subscriber_count(std::uint16_t eventgroup) const noexcept;
+    // 某个 key 的订阅者数
+    std::size_t subscriber_count(const SubscriptionKey &key) const noexcept;
 
-    // 总订阅条数（所有组合计）
+    // 全部订阅条数（所有 key 的订阅者之和）
     std::size_t total_subscriptions() const noexcept;
 
     // ---- 发布 ----
 
-    // 一次投递：发给哪条连接，发什么报文
     struct Delivery {
-        std::uint64_t connection = 0;
+        base::PeerId peer = base::kInvalidPeerId;
         Message message;
     };
 
-    // 发布一个事件。
-    //
-    // 返回：每个订阅者一份 Delivery，按 connection 升序。
+    // 生成并返回要投递的 NOTIFICATION 列表。
     //
     // 返回空 vector 的情况：
-    //   - 该事件没有 bind_event
-    //   - 该事件所属的组没有任何订阅者
+    //   - event 未 bind_event（此时 stats.dropped += 1）
+    //   - 没有 peer 订阅该 (service, instance, eventgroup)
     //
-    // const：发布不修改订阅表。
+    // 每条 Delivery 的 message 契约：
+    //   message_id        = event
+    //   request_id.client = **0x0000**（事件报文不使用 Client ID）
+    //   request_id.session= 0x0000（inactive session handling）
+    //   protocol_version  = kProtocolVersion
+    //   interface_version = **该服务绑定的版本**（不是调用方每次传）
+    //   message_type      = Notification
+    //   return_code       = Ok
+    //   payload           = 传入的 payload
     //
-    // 生成的 NOTIFICATION：
-    //   message_id         = event
-    //   request_id.client  = 订阅者的 client_id
-    //   request_id.session = 0
-    //   protocol_version   = kProtocolVersion
-    //   interface_version = interface_version（参数）
-    //   message_type       = Notification
-    //   return_code        = Ok
-    //   payload            = payload
-    std::vector<Delivery> publish(MessageId event, std::uint8_t interface_version,
-                                  const std::vector<std::uint8_t>& payload) const;
+    // 顺序：按 peer 的数值升序返回，保证可测。
+    std::vector<Delivery> publish(MessageId event,
+                                  const std::vector<std::uint8_t> &payload) const;
 
+    // ---- 统计 ----
     struct Stats {
-        std::uint64_t published = 0;  // 调用 publish 并且真的产生了投递的次数
-        std::uint64_t delivered = 0;  // 产生的 Delivery 总数
-        std::uint64_t dropped = 0;    // publish 时没有订阅者 / 未绑定
+        std::uint64_t published = 0;   // publish 调用且事件已绑定的次数（每调用 +1，不随订阅者数增长）
+        std::uint64_t delivered = 0;   // 产出的 Delivery 总数
+        std::uint64_t dropped = 0;     // 未能投递：事件未绑定
     };
 
     Stats stats() const noexcept { return stats_; }
     void reset_stats() noexcept { stats_ = Stats{}; }
 
 private:
-    // eventgroup -> { connection -> client_id }
-    std::map<std::uint16_t, std::map<std::uint64_t, std::uint16_t>> groups_;
+    struct ServiceBinding {
+        std::uint8_t version = 0;
+        std::uint16_t instance = 0;
+    };
 
-    // event（MessageId::value()）-> eventgroup
-    std::map<std::uint32_t, std::uint16_t> event_group_;
+    struct EventBinding {
+        std::uint16_t instance = 0;
+        std::uint16_t eventgroup = 0;
+    };
 
+    Options opts_;
+    std::map<std::uint16_t, ServiceBinding> services_;
+    std::map<std::uint32_t, EventBinding> events_;
+    std::map<SubscriptionKey, std::set<base::PeerId>> subscribers_;
     mutable Stats stats_{};
 };
 

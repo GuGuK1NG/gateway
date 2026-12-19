@@ -59,6 +59,11 @@ public:
     // 返回 nullopt 的唯一情况：65535 个 session 全部在途（实际不会发生）。
     //
     // 成功后：stats().requests +1，pending_count() +1
+    //
+    // ⚠️ 调用方约定（M3.2.6 明确，M3.2.9 再收紧）：
+    //   同一个 Service ID 的所有请求必须使用**同一个** Interface Version。
+    //   服务端是"一个服务一个版本"，这里却每次调用都能传不同值——
+    //   本类不做校验，由调用方保证；等 SD 客户端落地后会在发现服务时固定版本。
     std::optional<Message> build_request(MessageId id, std::uint8_t interface_version,
                                          const std::vector<std::uint8_t>& payload,
                                          std::uint64_t now_ms);

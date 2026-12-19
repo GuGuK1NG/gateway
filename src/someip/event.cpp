@@ -1,200 +1,206 @@
-// SOME/IP 事件订阅与发布的实现
+// SOME/IP 事件发布实现（M3.2.6c 返工）
+//
+// 契约见 include/gateway/someip/event.h 与 M3.2.6_协议层返工讨论.md §4。
 //
 // ===========================================================================
-// M3.2.4 实现：事件订阅与发布（已验收，95 checks）
+//  实现要点（契约见 event.h 与 M3.2.6_协议层返工讨论.md §4）：
+//    - NOTIFICATION 的 Client ID / Session ID 恒为 0（SWS_CM_10291）
+//    - 订阅键是 {service, instance, eventgroup} 三元组
+//    - interface_version 按服务绑定，publish 不再由调用方传
+// ===========================================================================
 
 #include "gateway/someip/event.h"
 
 namespace gateway::someip {
 
-// ---------------------------------------------------------------------------
-//  SubscribeEventgroup 解析
-// ---------------------------------------------------------------------------
-
-std::optional<std::uint16_t> parse_subscribe_eventgroup(
-    const std::vector<std::uint8_t>& payload) noexcept {
-    // TODO:
-    //   payload.size() < 2 -> return std::nullopt
-    //   否则按大端序读出前 2 字节：
-    //     value = (payload[0] << 8) | payload[1]
-    //
-    // 注意：message.cpp 里的 get_u16 在匿名 namespace 内，这里用不了，
-    //       自己写移位即可（只有两行）。
-    if(payload.size() < 2){
-        return std::nullopt;
+bool operator<(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept {
+    
+if (lhs.service != rhs.service) {
+        return lhs.service < rhs.service;
     }
-    std::uint16_t value = (payload[0]<<8)|payload[1];
-
-    return value;
+    if (lhs.instance != rhs.instance) {
+        return lhs.instance < rhs.instance;
+    }
+    return lhs.eventgroup < rhs.eventgroup;
 }
 
-// ---------------------------------------------------------------------------
-//  事件归属
-// ---------------------------------------------------------------------------
+bool operator==(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept {
+    return lhs.service == rhs.service &&
+           lhs.instance == rhs.instance &&
+           lhs.eventgroup == rhs.eventgroup;
+}
+
+bool operator!=(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+EventPublisher::EventPublisher(Options options) : opts_(options) {}
+
+bool EventPublisher::bind_service(std::uint16_t service, std::uint8_t interface_version) {
+    if(service == 0xFFFF){
+        return false;
+    }
+    if(services_.find(service)!= services_.end()){
+        return false;
+    }
+    if(opts_.local_instance == 0xFFFF || opts_.local_instance == 0x0000){
+        return false;
+    }
+    services_[service] = ServiceBinding{interface_version, opts_.local_instance};
+    return true;
+}
+
+std::optional<std::uint8_t> EventPublisher::service_version(std::uint16_t service) const noexcept {
+    auto it = services_.find(service);
+    if(it != services_.end()){
+        return it->second.version;
+    }
+    return std::nullopt;
+}
+
+std::size_t EventPublisher::service_count() const noexcept {
+    return services_.size();
+}
 
 bool EventPublisher::bind_event(MessageId event, std::uint16_t eventgroup) {
-    // TODO: event_group_[event.value()] = eventgroup; 然后 return true;
-    //       重复绑定以最后一次为准（map 的 operator[] 天然如此）
-    event_group_[event.value()] = eventgroup;
+    auto it = services_.find(event.service);
+    if(it == services_.end()){
+        return false;
+    }
+    auto evgroup = events_.find(event.value());
+    if(evgroup != events_.end() && evgroup->second.eventgroup != eventgroup){
+        return false;
+    }
+    events_[event.value()] = EventBinding{it->second.instance, eventgroup};
     return true;
 }
 
 bool EventPublisher::unbind_event(MessageId event) {
-    // TODO: return event_group_.erase(event.value()) > 0;
-    return  event_group_.erase(event.value())>0;
-}
-
-std::optional<std::uint16_t> EventPublisher::eventgroup_of(MessageId event) const noexcept {
-    // TODO: 查 event_group_，找到就返回组号，找不到返回 std::nullopt
-    auto it = event_group_.find(event.value());
-    if(it==event_group_.end()){
-        return std::nullopt;
-    }
-    return it->second;
-}
-
-// ---------------------------------------------------------------------------
-//  订阅
-// ---------------------------------------------------------------------------
-
-bool EventPublisher::subscribe(std::uint64_t connection, std::uint16_t client_id,
-                               std::uint16_t eventgroup) {
-    // TODO: 幂等——重复订阅也要返回 true，且不能重复插入
-    //
-    //   auto& subs = groups_[eventgroup];
-    //   subs[connection] = client_id;      // map 的 operator[] 天然幂等
-    //   return true;
-    //
-    // 注意：重复订阅时 client_id 会被覆盖成最新值，这是期望行为
-    //       （客户端重连后 client_id 可能变了）。
-    groups_[eventgroup][connection] = client_id;
-    
-    return true;
-}
-
-bool EventPublisher::unsubscribe(std::uint64_t connection, std::uint16_t eventgroup) {
-    // TODO:
-    //   找到 groups_ 里的 eventgroup，erase 掉这个 connection，
-    //   如果删除成功且该组空了，把空组也删掉（避免 groups_ 里留空壳）
-    //   返回是否真的删掉了
-    auto it = groups_.find(eventgroup);
-    if(it != groups_.end()){
-        if(it->second.erase(connection)){
-            if(groups_[eventgroup].empty()){
-                groups_.erase(eventgroup);   
-            }
-            return true;
-        }
+    if(events_.erase(event.value())){
+        return true;
     }
     return false;
 }
 
-std::size_t EventPublisher::unsubscribe_all(std::uint64_t connection) {
-    // TODO: 遍历所有组，把每个组里的这个 connection 删掉；
-    //       统计删了多少条，并把变空的组一并删掉（erase-remove 或用迭代器循环）
-    //       返回被清理的条数
-    //
-    // 注意：遍历 groups_ 的同时删除元素会让迭代器失效，
-    //       参考 M3.2.3 里 poll_timeouts 的处理方式（先收集再删）。
+std::optional<std::pair<std::uint16_t, std::uint16_t>>
+EventPublisher::eventgroup_of(MessageId event) const noexcept {
+    if(services_.find(event.service) == services_.end()){
+        return std::nullopt;
+    }
+    auto it = events_.find(event.value());
+    if(it != events_.end()){
+        return std::make_pair(it->second.instance, it->second.eventgroup);
+    }
+    return std::nullopt;
+}
+
+bool EventPublisher::subscribe(base::PeerId peer, const SubscriptionKey &key) {
+    if(!base::is_valid_peer_id(peer)||peer == base::kInvalidPeerId){
+        return false;
+    }
+    if(key.instance == 0xFFFF){
+        return false;
+    }
+    if(services_.find(key.service)== services_.end()){
+        return false;
+    }
+    subscribers_[key].insert(peer);
+    return true;
+}
+
+bool EventPublisher::unsubscribe(base::PeerId peer, const SubscriptionKey &key)
+{
+    auto it = subscribers_.find(key);
+    if (it == subscribers_.end()    )
+    {
+        return false;
+    }
+    auto peer_it = it->second.find(peer);
+    if (peer_it != it->second.end())
+    {
+        it->second.erase(peer_it);
+        if (it->second.empty())
+        {
+            subscribers_.erase(it);
+        }
+        return true;
+    }
+    return false;
+}
+
+std::size_t EventPublisher::unsubscribe_all(base::PeerId peer) {
     std::size_t count = 0;
-    std::vector<std::uint16_t> empty_groups;
-    for(auto& group : groups_){
-        auto& subs = group.second;
-        if(subs.erase(connection)){
+    for (auto it = subscribers_.begin(); it != subscribers_.end();) {
+        auto peer_it = it->second.find(peer);
+        if (peer_it != it->second.end()) {
+            it->second.erase(peer_it);
             ++count;
-            if(subs.empty()){
-                empty_groups.push_back(group.first);
+            if (it->second.empty()) {
+                it = subscribers_.erase(it);
+                continue;
             }
         }
-    }
-    for(auto group_id : empty_groups){
-        groups_.erase(group_id);
+        ++it;
     }
     return count;
 }
 
-bool EventPublisher::is_subscribed(std::uint64_t connection,
-                                   std::uint16_t eventgroup) const noexcept {
-    // TODO: 两级查找——先找组，再找连接
-    auto it = groups_.find(eventgroup);
-    if(it != groups_.end()){
-        if(it->second.find(connection) != it->second.end()){
-            return true;
-        }
+bool EventPublisher::is_subscribed(base::PeerId peer, const SubscriptionKey &key) const noexcept {
+    auto it = subscribers_.find(key);
+    if(it != subscribers_.end()){
+        return it->second.find(peer) != it->second.end();
     }
     return false;
 }
 
-std::size_t EventPublisher::subscriber_count(std::uint16_t eventgroup) const noexcept {
-    // TODO: 找到组就返回 size()，找不到返回 0
-    if(groups_.find(eventgroup) != groups_.end()){
-        return groups_.at(eventgroup).size();
+std::size_t EventPublisher::subscriber_count(const SubscriptionKey &key) const noexcept
+{
+    auto it = subscribers_.find(key);
+    if (it != subscribers_.end())
+    {
+        return it->second.size();
     }
     return 0;
 }
 
 std::size_t EventPublisher::total_subscriptions() const noexcept {
-    // TODO: 把所有组的 size() 加起来
-    std::size_t total = 0;
-    for(const auto& group : groups_){
-        total += group.second.size();
+    std::size_t count = 0;
+    for(const auto& pair : subscribers_) {
+        count += pair.second.size();
     }
-    return total;
+    return count;
 }
 
-// ---------------------------------------------------------------------------
-//  发布
-// ---------------------------------------------------------------------------
-
-std::vector<EventPublisher::Delivery> EventPublisher::publish(
-    MessageId event, std::uint8_t interface_version,
-    const std::vector<std::uint8_t>& payload) const {
-    // TODO:
-    //   1. 查 event_group_ 拿到组号；没绑定 -> ++stats_.dropped，返回空 vector
-    //   2. 查 groups_ 拿到该组的订阅者；没有订阅者 -> ++stats_.dropped，返回空 vector
-    //   3. 对每个订阅者（map 遍历天然按 connection 升序）：
-    //        构造 NOTIFICATION：
-    //          message_id         = event
-    //          request_id.client  = 订阅者的 client_id
-    //          request_id.session = 0
-    //          protocol_version   = kProtocolVersion
-    //          interface_version = interface_version
-    //          message_type       = MessageType::Notification
-    //          return_code        = ReturnCode::Ok
-    //          payload            = payload
-    //        塞进结果 vector<Delivery>{connection, std::move(msg)}
-    //   4. ++stats_.published; stats_.delivered += 结果数量;
-    //   5. 返回结果
-    //
-    // 注意：stats_ 在头文件里声明为 mutable，所以 const 函数里可以改它。
-    //       这是"逻辑 const"——发布不改变订阅关系，只改变计数。
-    std::vector<EventPublisher::Delivery> result;
-    auto it = event_group_.find(event.value());
-    if(it==event_group_.end()){
-        ++stats_.dropped;
+std::vector<EventPublisher::Delivery>
+EventPublisher::publish(MessageId event, const std::vector<std::uint8_t> &payload) const {
+    auto it = events_.find(event.value());  
+    if(it == events_.end()){
+        stats_.dropped++;
         return {};
     }
-    const auto& subscribers = groups_.find(it->second);
-    if(subscribers==groups_.end()){
-        ++stats_.dropped;
+    std::uint16_t instance = it->second.instance;
+    auto subsers = subscribers_.find(SubscriptionKey{event.service, instance, it->second.eventgroup});
+    if(subsers == subscribers_.end()){
+        stats_.published++;
         return {};
     }
-    ++stats_.published;
-    for(const auto& kv:subscribers->second){
-        Message msg;
-        msg.header.message_id = event;
-        msg.header.request_id.client = kv.second;
-        msg.header.request_id.session = 0;
-        msg.header.protocol_version = kProtocolVersion;
-        msg.header.interface_version = interface_version;
-        msg.header.message_type = MessageType::Notification;
-        msg.header.return_code = ReturnCode::Ok;
-        msg.payload = payload;
-        result.push_back({kv.first, std::move(msg)});
-        ++stats_.delivered;
+    std::vector<EventPublisher::Delivery> deliveries;
+    for(const auto& peer : subsers->second){
+        Delivery delivery;
+        delivery.peer = peer;
+        delivery.message.header.message_id = event;
+        delivery.message.header.request_id.client = 0x0000;
+        delivery.message.header.request_id.session = 0x0000;
+        delivery.message.header.protocol_version = kProtocolVersion;
+        delivery.message.header.interface_version = services_.at(event.service).version;
+        delivery.message.header.message_type = MessageType::Notification;
+        delivery.message.header.return_code = ReturnCode::Ok;
+        delivery.message.payload = payload;
+        deliveries.push_back(delivery);
+        stats_.delivered++;
     }
-
-    return result;
+    stats_.published++;
+    return deliveries;
 }
 
 }  // namespace gateway::someip

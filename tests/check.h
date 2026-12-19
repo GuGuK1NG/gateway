@@ -91,8 +91,12 @@ inline int summary() {
 
 #define CHECK_EQ(a, b)                                                        \
     do {                                                                      \
-        const auto& check_lhs_ = (a);                                         \
-        const auto& check_rhs_ = (b);                                         \
+        /* 按值捕获，不用 const auto&                                         \
+         * 原因：若实参是「临时对象的成员」（如 opt().value 或 ptr_temp->x）， \
+         * 绑定 const 引用不会延长临时对象的生命周期，比较时读到的是垃圾值。  \
+         * 按值拷贝让这个陷阱不可能再出现（本项目测试里都是可拷贝的小类型）。 */ \
+        const auto check_lhs_ = (a);                                          \
+        const auto check_rhs_ = (b);                                          \
         if (check_lhs_ == check_rhs_) {                                       \
             ::check::pass();                                                  \
         } else {                                                              \

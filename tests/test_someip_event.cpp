@@ -1,18 +1,40 @@
-// SOME/IP 事件订阅与发布测试
+// SOME/IP 事件发布测试（M3.2.6c：Client ID=0、订阅键带 service/instance、服务级版本）
 //
 // 运行：
 //   ~/build/debug/tests/test_someip_event
-//   ~/build/debug/tests/test_someip_event publish    # 只跑名字含 publish 的用例
+//   ~/build/debug/tests/test_someip_event publish_isolation   # 只跑名字含该子串的用例
+//
+// 对应验收：M3.2.6_协议层返工讨论.md §1 的 A19–A28、A37–A42
 
 #include "check.h"
 #include "gateway/someip/event.h"
 
 #include <cstdint>
+#include <initializer_list>
+#include <utility>
 #include <vector>
 
 namespace {
 
 namespace sip = gateway::someip;
+namespace base = gateway::base;
+
+sip::MessageId ev(std::uint16_t service, std::uint16_t member) {
+    return sip::MessageId{service, member};
+}
+
+base::PeerId peer_of(std::uint64_t native) {
+    return base::make_peer_id(base::TransportKind::Tcp, native);
+}
+
+sip::SubscriptionKey key_of(std::uint16_t service, std::uint16_t instance,
+                            std::uint16_t eventgroup) {
+    sip::SubscriptionKey k;
+    k.service = service;
+    k.instance = instance;
+    k.eventgroup = eventgroup;
+    return k;
+}
 
 std::vector<std::uint8_t> bytes_of(std::initializer_list<unsigned> init) {
     std::vector<std::uint8_t> v;
@@ -23,151 +45,194 @@ std::vector<std::uint8_t> bytes_of(std::initializer_list<unsigned> init) {
     return v;
 }
 
-constexpr sip::MessageId kSpeed{0x1000, 0x0001};
-constexpr sip::MessageId kTemp{0x1000, 0x0002};
-constexpr sip::MessageId kRpm{0x1000, 0x0003};
-
-constexpr std::uint16_t kGroupVehicle = 0x0001;
-constexpr std::uint16_t kGroupEngine = 0x0002;
-
 // ===========================================================================
-//  SubscribeEventgroup 解析
+//  服务级绑定（A23、A40）
 // ===========================================================================
 
-void test_parse() {
-    if (!check::selected("parse")) {
+void test_service_bind() {
+    if (!check::selected("service_bind")) {
         return;
     }
-    check::begin("parse");
+    check::begin("service_bind");
 
-    // 正常：Eventgroup ID = 0x0001
-    {
-        const auto id = sip::parse_subscribe_eventgroup(bytes_of({0x00, 0x01, 0xFF, 0xFF, 0xFF, 0x00}));
-        CHECK_TRUE(id.has_value());
-        if (id.has_value()) {
-            CHECK_EQ(*id, static_cast<std::uint16_t>(0x0001));
-        }
+    sip::EventPublisher ep;
+    CHECK_EQ(ep.service_count(), static_cast<std::size_t>(0));
+    CHECK_FALSE(ep.service_version(0x1234).has_value());
+
+    CHECK_TRUE(ep.bind_service(0x1234, 3));
+    CHECK_EQ(ep.service_count(), static_cast<std::size_t>(1));
+    CHECK_TRUE(ep.service_version(0x1234).has_value());
+    if (ep.service_version(0x1234).has_value()) {
+        CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x1234)), 3u);
     }
 
-    // 大端序：0x1234 是 12 34，不是 34 12
-    {
-        const auto id = sip::parse_subscribe_eventgroup(bytes_of({0x12, 0x34}));
-        CHECK_TRUE(id.has_value());
-        if (id.has_value()) {
-            CHECK_EQ(*id, static_cast<std::uint16_t>(0x1234));
-        }
+    // 同版本重复 -> false
+    CHECK_FALSE(ep.bind_service(0x1234, 3));
+    // 不同版本重复 -> false，版本保持首次值
+    CHECK_FALSE(ep.bind_service(0x1234, 9));
+    CHECK_EQ(ep.service_count(), static_cast<std::size_t>(1));
+    if (ep.service_version(0x1234).has_value()) {
+        CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x1234)), 3u);
     }
 
-    // 正好 2 字节，够
+    // 保留服务
+    CHECK_FALSE(ep.bind_service(0xFFFF, 1));
+
+    // local_instance 非法
     {
-        const auto id = sip::parse_subscribe_eventgroup(bytes_of({0x00, 0x02}));
-        CHECK_TRUE(id.has_value());
-        if (id.has_value()) {
-            CHECK_EQ(*id, static_cast<std::uint16_t>(2));
-        }
+        sip::EventPublisher bad_instance(sip::EventPublisher::Options{0xFFFF});
+        CHECK_FALSE(bad_instance.bind_service(0x1234, 1));
+        CHECK_EQ(bad_instance.service_count(), static_cast<std::size_t>(0));
+    }
+    {
+        sip::EventPublisher zero_instance(sip::EventPublisher::Options{0x0000});
+        CHECK_FALSE(zero_instance.bind_service(0x1234, 1));
     }
 
-    // 不足 2 字节
-    CHECK_FALSE(sip::parse_subscribe_eventgroup({}).has_value());
-    CHECK_FALSE(sip::parse_subscribe_eventgroup(bytes_of({0x01})).has_value());
+    // 多个服务，各自的版本互不影响
+    CHECK_TRUE(ep.bind_service(0x5678, 7));
+    if (ep.service_version(0x5678).has_value()) {
+        CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x5678)), 7u);
+    }
+    if (ep.service_version(0x1234).has_value()) {
+        CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x1234)), 3u);
+    }
 
-    // 固定 MessageId 常量
-    CHECK_EQ(sip::kSubscribeEventgroupId.service, static_cast<std::uint16_t>(0xFFFF));
-    CHECK_EQ(sip::kSubscribeEventgroupId.member, static_cast<std::uint16_t>(0x0001));
-
-    check::end("parse");
+    check::end("service_bind");
 }
 
 // ===========================================================================
-//  事件归属
+//  事件绑定（A23、A24、A25、A38、A39、A40、A41）
 // ===========================================================================
 
-void test_bind() {
-    if (!check::selected("bind")) {
+void test_event_bind() {
+    if (!check::selected("event_bind")) {
         return;
     }
-    check::begin("bind");
+    check::begin("event_bind");
 
-    sip::EventPublisher pub;
+    sip::EventPublisher ep{sip::EventPublisher::Options{5}};
 
-    // 未绑定
-    CHECK_FALSE(pub.eventgroup_of(kSpeed).has_value());
+    // A38：服务未绑定 -> false
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+    CHECK_FALSE(ep.eventgroup_of(ev(0x1234, 0x8001)).has_value());
 
-    // 绑定后能查到
-    CHECK_TRUE(pub.bind_event(kSpeed, kGroupVehicle));
-    CHECK_TRUE(pub.eventgroup_of(kSpeed).has_value());
-    if (pub.eventgroup_of(kSpeed).has_value()) {
-        CHECK_EQ(*pub.eventgroup_of(kSpeed), kGroupVehicle);
+    CHECK_TRUE(ep.bind_service(0x1234, 2));
+
+    // 正常绑定
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+    CHECK_TRUE(ep.eventgroup_of(ev(0x1234, 0x8001)).has_value());
+    if (ep.eventgroup_of(ev(0x1234, 0x8001)).has_value()) {
+        const auto info = *ep.eventgroup_of(ev(0x1234, 0x8001));
+        CHECK_EQ(info.first, 5);        // instance 来自服务绑定 = local_instance
+        CHECK_EQ(info.second, 0x0001);  // eventgroup
     }
 
-    // 重复绑定：以最后一次为准
-    CHECK_TRUE(pub.bind_event(kSpeed, kGroupEngine));
-    if (pub.eventgroup_of(kSpeed).has_value()) {
-        CHECK_EQ(*pub.eventgroup_of(kSpeed), kGroupEngine);
+    // A39：同一事件改绑不同 group -> false，绑定不变
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x8001), 0x0002));
+    // 注意：先存成具名变量再断言。
+    // 直接写 CHECK_EQ(ep.eventgroup_of(...)->second, ...) 会悬空——
+    // CHECK_EQ 把参数绑定到 const 引用，而 `临时optional->member` 不延长临时对象生命周期。
+    const auto after_rebind = ep.eventgroup_of(ev(0x1234, 0x8001));
+    CHECK_TRUE(after_rebind.has_value());
+    if (after_rebind.has_value()) {
+        CHECK_EQ(after_rebind->second, 0x0001);
     }
 
-    // 多个事件绑到同一组
-    CHECK_TRUE(pub.bind_event(kTemp, kGroupEngine));
-    CHECK_TRUE(pub.bind_event(kRpm, kGroupEngine));
+    // A25：重复绑定完全相同的参数 -> true（幂等），绑定不变
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+    const auto after_same = ep.eventgroup_of(ev(0x1234, 0x8001));
+    CHECK_TRUE(after_same.has_value());
+    if (after_same.has_value()) {
+        CHECK_EQ(after_same->first, 5);
+        CHECK_EQ(after_same->second, 0x0001);
+    }
+
+    // 同一服务可以有多个事件
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8002), 0x0002));
+    CHECK_TRUE(ep.eventgroup_of(ev(0x1234, 0x8002)).has_value());
+
+    // 不同服务的事件
+    CHECK_TRUE(ep.bind_service(0x5678, 1));
+    CHECK_TRUE(ep.bind_event(ev(0x5678, 0x8001), 0x0001));
 
     // 解绑
-    CHECK_TRUE(pub.unbind_event(kTemp));
-    CHECK_FALSE(pub.eventgroup_of(kTemp).has_value());
-    // 其他还在
-    CHECK_TRUE(pub.eventgroup_of(kSpeed).has_value());
-    CHECK_TRUE(pub.eventgroup_of(kRpm).has_value());
+    CHECK_TRUE(ep.unbind_event(ev(0x1234, 0x8001)));
+    CHECK_FALSE(ep.eventgroup_of(ev(0x1234, 0x8001)).has_value());
+    CHECK_FALSE(ep.unbind_event(ev(0x1234, 0x8001)));
 
-    // 解绑不存在的
-    CHECK_FALSE(pub.unbind_event(kTemp));
+    // A40：解绑事件后服务仍在
+    CHECK_TRUE(ep.service_version(0x1234).has_value());
 
-    check::end("bind");
+    // A40：解绑不能绕过"版本不可变"——服务绑定还在，重绑服务仍 false
+    CHECK_FALSE(ep.bind_service(0x1234, 99));
+    if (ep.service_version(0x1234).has_value()) {
+        CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x1234)), 2u);
+    }
+
+    check::end("event_bind");
 }
 
 // ===========================================================================
-//  订阅
+//  订阅规则（A20、A26、A37）
 // ===========================================================================
 
-void test_subscribe() {
-    if (!check::selected("subscribe")) {
+void test_subscribe_rules() {
+    if (!check::selected("subscribe_rules")) {
         return;
     }
-    check::begin("subscribe");
+    check::begin("subscribe_rules");
 
-    sip::EventPublisher pub;
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(0));
-    CHECK_EQ(pub.subscriber_count(kGroupVehicle), static_cast<std::size_t>(0));
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    CHECK_TRUE(ep.bind_service(0x1234, 1));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+
+    const auto p1 = peer_of(1);
+    const auto p2 = peer_of(2);
+
+    // A37：非法 PeerId
+    CHECK_FALSE(ep.subscribe(base::kInvalidPeerId, key_of(0x1234, 1, 0x0001)));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
+
+    // A37：instance == 0xFFFF（通配只属于 FindService）
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 0xFFFF, 0x0001)));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
+
+    // A37：服务未绑定
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x9999, 1, 0x0001)));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
 
     // 正常订阅
-    CHECK_TRUE(pub.subscribe(100, 0x0001, kGroupVehicle));
-    CHECK_EQ(pub.subscriber_count(kGroupVehicle), static_cast<std::size_t>(1));
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(1));
-    CHECK_TRUE(pub.is_subscribed(100, kGroupVehicle));
-    CHECK_FALSE(pub.is_subscribed(101, kGroupVehicle));
+    CHECK_TRUE(ep.subscribe(p1, key_of(0x1234, 1, 0x0001)));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(1));
+    CHECK_EQ(ep.subscriber_count(key_of(0x1234, 1, 0x0001)), static_cast<std::size_t>(1));
+    CHECK_TRUE(ep.is_subscribed(p1, key_of(0x1234, 1, 0x0001)));
 
-    // 幂等：重复订阅返回 true，但计数不变
-    CHECK_TRUE(pub.subscribe(100, 0x0001, kGroupVehicle));
-    CHECK_EQ(pub.subscriber_count(kGroupVehicle), static_cast<std::size_t>(1));
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(1));
+    // A26：幂等
+    CHECK_TRUE(ep.subscribe(p1, key_of(0x1234, 1, 0x0001)));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(1));
+    CHECK_EQ(ep.subscriber_count(key_of(0x1234, 1, 0x0001)), static_cast<std::size_t>(1));
 
-    // 另一个连接订阅同一组
-    CHECK_TRUE(pub.subscribe(200, 0x0002, kGroupVehicle));
-    CHECK_EQ(pub.subscriber_count(kGroupVehicle), static_cast<std::size_t>(2));
+    // 第二个订阅者
+    CHECK_TRUE(ep.subscribe(p2, key_of(0x1234, 1, 0x0001)));
+    CHECK_EQ(ep.subscriber_count(key_of(0x1234, 1, 0x0001)), static_cast<std::size_t>(2));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(2));
 
-    // 同一连接订阅第二个组
-    CHECK_TRUE(pub.subscribe(100, 0x0001, kGroupEngine));
-    CHECK_EQ(pub.subscriber_count(kGroupEngine), static_cast<std::size_t>(1));
-    CHECK_EQ(pub.subscriber_count(kGroupVehicle), static_cast<std::size_t>(2));
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(3));
+    // 不同 group 独立计数
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8002), 0x0002));
+    CHECK_TRUE(ep.subscribe(p1, key_of(0x1234, 1, 0x0002)));
+    CHECK_EQ(ep.subscriber_count(key_of(0x1234, 1, 0x0002)), static_cast<std::size_t>(1));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(3));
 
-    // 同一连接可以同时在两个组里
-    CHECK_TRUE(pub.is_subscribed(100, kGroupVehicle));
-    CHECK_TRUE(pub.is_subscribed(100, kGroupEngine));
+    // 未订阅的 key
+    CHECK_FALSE(ep.is_subscribed(p2, key_of(0x1234, 1, 0x0002)));
+    CHECK_EQ(ep.subscriber_count(key_of(0x1234, 1, 0x0009)), static_cast<std::size_t>(0));
 
-    check::end("subscribe");
+    check::end("subscribe_rules");
 }
 
 // ===========================================================================
-//  退订
+//  退订（A27、A28）
 // ===========================================================================
 
 void test_unsubscribe() {
@@ -176,135 +241,259 @@ void test_unsubscribe() {
     }
     check::begin("unsubscribe");
 
-    sip::EventPublisher pub;
-    pub.subscribe(100, 1, kGroupVehicle);
-    pub.subscribe(100, 1, kGroupEngine);
-    pub.subscribe(200, 2, kGroupVehicle);
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(3));
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    CHECK_TRUE(ep.bind_service(0x1234, 1));
+    CHECK_TRUE(ep.bind_service(0x5678, 1));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+    CHECK_TRUE(ep.bind_event(ev(0x5678, 0x8001), 0x0001));
+
+    const auto p1 = peer_of(1);
+    const auto k1 = key_of(0x1234, 1, 0x0001);
+    const auto k2 = key_of(0x5678, 1, 0x0001);
+
+    CHECK_TRUE(ep.subscribe(p1, k1));
+    CHECK_TRUE(ep.subscribe(p1, k2));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(2));
 
     // 退订一个
-    CHECK_TRUE(pub.unsubscribe(100, kGroupVehicle));
-    CHECK_FALSE(pub.is_subscribed(100, kGroupVehicle));
-    CHECK_EQ(pub.subscriber_count(kGroupVehicle), static_cast<std::size_t>(1));
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(2));
+    CHECK_TRUE(ep.unsubscribe(p1, k1));
+    CHECK_FALSE(ep.is_subscribed(p1, k1));
+    CHECK_TRUE(ep.is_subscribed(p1, k2));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(1));
 
-    // 退订不存在
-    CHECK_FALSE(pub.unsubscribe(100, kGroupVehicle));
-    CHECK_FALSE(pub.unsubscribe(999, kGroupVehicle));
+    // 重复退订 -> false
+    CHECK_FALSE(ep.unsubscribe(p1, k1));
 
-    // unsubscribe_all 清理一个连接的所有组
-    const std::size_t removed = pub.unsubscribe_all(100);
-    CHECK_EQ(removed, static_cast<std::size_t>(1));  // 只剩 kGroupEngine
-    CHECK_FALSE(pub.is_subscribed(100, kGroupEngine));
-    CHECK_FALSE(pub.is_subscribed(100, kGroupVehicle));
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(1));
-    // 别人不受影响
-    CHECK_TRUE(pub.is_subscribed(200, kGroupVehicle));
+    // A28：unsubscribe_all 返回清除条数
+    CHECK_TRUE(ep.subscribe(p1, k1));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(2));
+    CHECK_EQ(ep.unsubscribe_all(p1), static_cast<std::size_t>(2));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
+    CHECK_FALSE(ep.is_subscribed(p1, k1));
+    CHECK_FALSE(ep.is_subscribed(p1, k2));
 
-    // 再清一次没东西可清
-    CHECK_EQ(pub.unsubscribe_all(100), static_cast<std::size_t>(0));
+    // 再清一次 -> 0
+    CHECK_EQ(ep.unsubscribe_all(p1), static_cast<std::size_t>(0));
 
-    // 清一个多组订阅的连接
-    pub.subscribe(300, 3, kGroupVehicle);
-    pub.subscribe(300, 3, kGroupEngine);
-    CHECK_EQ(pub.unsubscribe_all(300), static_cast<std::size_t>(2));
-    CHECK_EQ(pub.total_subscriptions(), static_cast<std::size_t>(1));
+    // 不影响其他 peer
+    const auto p2 = peer_of(2);
+    CHECK_TRUE(ep.subscribe(p1, k1));
+    CHECK_TRUE(ep.subscribe(p2, k1));
+    CHECK_EQ(ep.unsubscribe_all(p1), static_cast<std::size_t>(1));
+    CHECK_TRUE(ep.is_subscribed(p2, k1));
+
+    // 边界：key 仍在（p2 还订阅着），但 p3 从未订阅过它 ->
+    // "不存在返回 false"指的是 (peer, key) 这条关系不存在，不是 key 不存在。
+    const auto p3 = peer_of(3);
+    CHECK_FALSE(ep.unsubscribe(p3, k1));
+    CHECK_TRUE(ep.is_subscribed(p2, k1));
+    CHECK_EQ(ep.subscriber_count(k1), static_cast<std::size_t>(1));
 
     check::end("unsubscribe");
 }
 
 // ===========================================================================
-//  发布
+//  发布：NOTIFICATION 头字段（A19、A24）
 // ===========================================================================
 
-void test_publish() {
-    if (!check::selected("publish")) {
+void test_publish_ok() {
+    if (!check::selected("publish_ok")) {
         return;
     }
-    check::begin("publish");
+    check::begin("publish_ok");
 
-    sip::EventPublisher pub;
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    CHECK_TRUE(ep.bind_service(0x1234, 3));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
 
-    // 事件没绑定 -> 空
-    CHECK_EQ(pub.publish(kSpeed, 1, bytes_of({0x01})).size(), static_cast<std::size_t>(0));
+    const auto p1 = peer_of(1);
+    CHECK_TRUE(ep.subscribe(p1, key_of(0x1234, 1, 0x0001)));
 
-    pub.bind_event(kSpeed, kGroupVehicle);
-    pub.bind_event(kRpm, kGroupEngine);
-
-    // 绑定了但没人订阅 -> 空
-    CHECK_EQ(pub.publish(kSpeed, 1, bytes_of({0x01})).size(), static_cast<std::size_t>(0));
-
-    // 两个订阅者
-    pub.subscribe(300, 0x0003, kGroupVehicle);
-    pub.subscribe(100, 0x0001, kGroupVehicle);
-
-    const auto out = pub.publish(kSpeed, 7, bytes_of({0xAA, 0xBB}));
-    CHECK_EQ(out.size(), static_cast<std::size_t>(2));
-
-    if (out.size() == 2) {
-        // 按 connection 升序：100 在 300 前面
-        CHECK_EQ(out[0].connection, static_cast<std::uint64_t>(100));
-        CHECK_EQ(out[1].connection, static_cast<std::uint64_t>(300));
-
-        // 报文内容
-        const auto& m = out[0].message;
-        CHECK_TRUE(m.header.message_id == kSpeed);
-        CHECK_EQ(m.header.message_id.service, 0x1000);
-        CHECK_EQ(m.header.message_id.member, 0x0001);
-        CHECK_TRUE(m.header.message_type == sip::MessageType::Notification);
-        CHECK_TRUE(m.header.return_code == sip::ReturnCode::Ok);
-        CHECK_EQ(static_cast<unsigned>(m.header.protocol_version), 0x01u);
-        CHECK_EQ(static_cast<unsigned>(m.header.interface_version), 7u);
-
-        // request_id：client = 订阅者的 client_id，session = 0
-        CHECK_EQ(m.header.request_id.client, static_cast<std::uint16_t>(0x0001));
-        CHECK_EQ(m.header.request_id.session, static_cast<std::uint16_t>(0));
-
-        // 第二个订阅者的 client_id 是 0x0003
-        CHECK_EQ(out[1].message.header.request_id.client, static_cast<std::uint16_t>(0x0003));
-
-        // payload 原样
-        CHECK_EQ(m.payload.size(), static_cast<std::size_t>(2));
-        if (m.payload.size() == 2) {
-            CHECK_EQ(static_cast<unsigned>(m.payload[0]), 0xAAu);
-            CHECK_EQ(static_cast<unsigned>(m.payload[1]), 0xBBu);
-        }
+    const auto deliveries = ep.publish(ev(0x1234, 0x8001), bytes_of({0xDE, 0xAD}));
+    CHECK_EQ(deliveries.size(), static_cast<std::size_t>(1));
+    if (deliveries.size() != 1) {
+        check::end("publish_ok");
+        return;
     }
 
-    // 另一个组的事件只发给订阅该组的人
-    pub.subscribe(200, 0x0002, kGroupEngine);
-    const auto out2 = pub.publish(kRpm, 7, {});
-    CHECK_EQ(out2.size(), static_cast<std::size_t>(1));
-    if (out2.size() == 1) {
-        CHECK_EQ(out2[0].connection, static_cast<std::uint64_t>(200));
-        CHECK_EQ(out2[0].message.header.request_id.client, static_cast<std::uint16_t>(0x0002));
-        CHECK_EQ(out2[0].message.payload.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(deliveries[0].peer, p1);
+
+    const auto &m = deliveries[0].message;
+    CHECK_TRUE(m.header.message_id == ev(0x1234, 0x8001));
+    CHECK_EQ(m.header.message_id.service, 0x1234);
+    CHECK_EQ(m.header.message_id.member, 0x8001);
+
+    // A19：事件报文不使用 Client ID
+    CHECK_EQ(m.header.request_id.client, 0x0000);
+    CHECK_EQ(m.header.request_id.session, 0x0000);
+
+    CHECK_TRUE(m.header.message_type == sip::MessageType::Notification);
+    CHECK_TRUE(m.header.return_code == sip::ReturnCode::Ok);
+    // A24：版本来自服务绑定，不是调用方传
+    CHECK_EQ(static_cast<unsigned>(m.header.interface_version), 3u);
+    CHECK_EQ(static_cast<unsigned>(m.header.protocol_version), sip::kProtocolVersion);
+
+    CHECK_EQ(m.payload.size(), static_cast<std::size_t>(2));
+    if (m.payload.size() == 2) {
+        CHECK_EQ(static_cast<unsigned>(m.payload[0]), 0xDEu);
+        CHECK_EQ(static_cast<unsigned>(m.payload[1]), 0xADu);
     }
 
     // 空 payload 合法
-    const auto out3 = pub.publish(kSpeed, 7, {});
-    CHECK_EQ(out3.size(), static_cast<std::size_t>(2));
-    if (!out3.empty()) {
-        CHECK_EQ(out3[0].message.payload.size(), static_cast<std::size_t>(0));
+    const auto empty = ep.publish(ev(0x1234, 0x8001), {});
+    CHECK_EQ(empty.size(), static_cast<std::size_t>(1));
+    if (empty.size() == 1) {
+        CHECK_EQ(empty[0].message.payload.size(), static_cast<std::size_t>(0));
     }
 
-    // 退订后不再收到
-    pub.unsubscribe(100, kGroupVehicle);
-    const auto out4 = pub.publish(kSpeed, 7, {});
-    CHECK_EQ(out4.size(), static_cast<std::size_t>(1));
-    if (out4.size() == 1) {
-        CHECK_EQ(out4[0].connection, static_cast<std::uint64_t>(300));
-    }
-
-    // 断开清理后不再收到
-    pub.unsubscribe_all(300);
-    CHECK_EQ(pub.publish(kSpeed, 7, {}).size(), static_cast<std::size_t>(0));
-
-    check::end("publish");
+    check::end("publish_ok");
 }
 
 // ===========================================================================
-//  统计
+//  隔离：跨服务 / 跨实例不能串台（A21、A22）
+// ===========================================================================
+
+void test_publish_isolation() {
+    if (!check::selected("publish_isolation")) {
+        return;
+    }
+    check::begin("publish_isolation");
+
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    CHECK_TRUE(ep.bind_service(0x1111, 1));
+    CHECK_TRUE(ep.bind_service(0x2222, 1));
+
+    // 两个服务用**同一个 eventgroup ID**
+    CHECK_TRUE(ep.bind_event(ev(0x1111, 0x8001), 0x0001));
+    CHECK_TRUE(ep.bind_event(ev(0x2222, 0x8001), 0x0001));
+
+    const auto pa = peer_of(1);
+    const auto pb = peer_of(2);
+
+    CHECK_TRUE(ep.subscribe(pa, key_of(0x1111, 1, 0x0001)));
+    CHECK_TRUE(ep.subscribe(pb, key_of(0x2222, 1, 0x0001)));
+
+    // A21：发布服务 B 的事件，只到 pb，不到 pa
+    {
+        const auto d = ep.publish(ev(0x2222, 0x8001), bytes_of({0x22}));
+        CHECK_EQ(d.size(), static_cast<std::size_t>(1));
+        if (d.size() == 1) {
+            CHECK_EQ(d[0].peer, pb);
+        }
+    }
+
+    // A21：反向同理
+    {
+        const auto d = ep.publish(ev(0x1111, 0x8001), bytes_of({0x11}));
+        CHECK_EQ(d.size(), static_cast<std::size_t>(1));
+        if (d.size() == 1) {
+            CHECK_EQ(d[0].peer, pa);
+        }
+    }
+
+    // A22：订阅了错误的 instance -> 收不到
+    {
+        const auto pc = peer_of(3);
+        CHECK_TRUE(ep.subscribe(pc, key_of(0x1111, 2, 0x0001)));   // instance 2，但事件绑在 instance 1
+        const auto d = ep.publish(ev(0x1111, 0x8001), {});
+        CHECK_EQ(d.size(), static_cast<std::size_t>(1));
+        if (d.size() == 1) {
+            CHECK_TRUE(d[0].peer != pc);
+        }
+    }
+
+    // 同一服务同一 group、不同 instance 的两个订阅者互不影响
+    {
+        sip::EventPublisher ep2{sip::EventPublisher::Options{1}};
+        CHECK_TRUE(ep2.bind_service(0x1111, 1));
+        CHECK_TRUE(ep2.bind_event(ev(0x1111, 0x8001), 0x0001));
+        const auto x = peer_of(10);
+        const auto y = peer_of(11);
+        CHECK_TRUE(ep2.subscribe(x, key_of(0x1111, 1, 0x0001)));
+        CHECK_TRUE(ep2.subscribe(y, key_of(0x1111, 7, 0x0001)));
+        const auto d = ep2.publish(ev(0x1111, 0x8001), {});
+        CHECK_EQ(d.size(), static_cast<std::size_t>(1));
+        if (d.size() == 1) {
+            CHECK_EQ(d[0].peer, x);
+        }
+    }
+
+    check::end("publish_isolation");
+}
+
+// ===========================================================================
+//  未绑定事件 / 无订阅者（A42）
+// ===========================================================================
+
+void test_publish_unbound() {
+    if (!check::selected("publish_unbound")) {
+        return;
+    }
+    check::begin("publish_unbound");
+
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    ep.reset_stats();
+
+    // 事件从未绑定
+    const auto d1 = ep.publish(ev(0x1234, 0x8001), bytes_of({0x01}));
+    CHECK_EQ(d1.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(ep.stats().dropped, static_cast<std::uint64_t>(1));
+    CHECK_EQ(ep.stats().published, static_cast<std::uint64_t>(0));
+    CHECK_EQ(ep.stats().delivered, static_cast<std::uint64_t>(0));
+
+    // 绑定了但没订阅者：算 published，delivered 为 0，不算 dropped
+    CHECK_TRUE(ep.bind_service(0x1234, 1));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+    const auto d2 = ep.publish(ev(0x1234, 0x8001), {});
+    CHECK_EQ(d2.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(ep.stats().published, static_cast<std::uint64_t>(1));
+    CHECK_EQ(ep.stats().delivered, static_cast<std::uint64_t>(0));
+    CHECK_EQ(ep.stats().dropped, static_cast<std::uint64_t>(1));
+
+    // 解绑后再发布 -> dropped 再 +1
+    CHECK_TRUE(ep.unbind_event(ev(0x1234, 0x8001)));
+    const auto d3 = ep.publish(ev(0x1234, 0x8001), {});
+    CHECK_EQ(d3.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(ep.stats().dropped, static_cast<std::uint64_t>(2));
+
+    check::end("publish_unbound");
+}
+
+// ===========================================================================
+//  投递顺序（A42）
+// ===========================================================================
+
+void test_publish_ordering() {
+    if (!check::selected("publish_ordering")) {
+        return;
+    }
+    check::begin("publish_ordering");
+
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    CHECK_TRUE(ep.bind_service(0x1234, 1));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+
+    // 故意乱序订阅
+    const auto p5 = peer_of(5);
+    const auto p1 = peer_of(1);
+    const auto p3 = peer_of(3);
+    CHECK_TRUE(ep.subscribe(p5, key_of(0x1234, 1, 0x0001)));
+    CHECK_TRUE(ep.subscribe(p1, key_of(0x1234, 1, 0x0001)));
+    CHECK_TRUE(ep.subscribe(p3, key_of(0x1234, 1, 0x0001)));
+
+    const auto d = ep.publish(ev(0x1234, 0x8001), {});
+    CHECK_EQ(d.size(), static_cast<std::size_t>(3));
+    if (d.size() == 3) {
+        CHECK_EQ(d[0].peer, p1);
+        CHECK_EQ(d[1].peer, p3);
+        CHECK_EQ(d[2].peer, p5);
+    }
+
+    check::end("publish_ordering");
+}
+
+// ===========================================================================
+//  统计口径（A42）
 // ===========================================================================
 
 void test_stats() {
@@ -313,39 +502,73 @@ void test_stats() {
     }
     check::begin("stats");
 
-    sip::EventPublisher pub;
-    CHECK_EQ(pub.stats().published, static_cast<std::uint64_t>(0));
+    sip::EventPublisher ep{sip::EventPublisher::Options{1}};
+    CHECK_TRUE(ep.bind_service(0x1234, 1));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
+    CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8002), 0x0002));
 
-    // 未绑定 -> dropped
-    pub.publish(kSpeed, 1, {});
-    CHECK_EQ(pub.stats().dropped, static_cast<std::uint64_t>(1));
-    CHECK_EQ(pub.stats().published, static_cast<std::uint64_t>(0));
+    const auto p1 = peer_of(1);
+    const auto p2 = peer_of(2);
+    CHECK_TRUE(ep.subscribe(p1, key_of(0x1234, 1, 0x0001)));
+    CHECK_TRUE(ep.subscribe(p2, key_of(0x1234, 1, 0x0001)));
 
-    // 绑定但无订阅者 -> dropped
-    pub.bind_event(kSpeed, kGroupVehicle);
-    pub.publish(kSpeed, 1, {});
-    CHECK_EQ(pub.stats().dropped, static_cast<std::uint64_t>(2));
+    ep.reset_stats();
 
-    // 有订阅者 -> published + delivered
-    pub.subscribe(100, 1, kGroupVehicle);
-    pub.subscribe(200, 2, kGroupVehicle);
-    const auto out = pub.publish(kSpeed, 1, {});
-    CHECK_EQ(out.size(), static_cast<std::size_t>(2));
-    CHECK_EQ(pub.stats().published, static_cast<std::uint64_t>(1));
-    CHECK_EQ(pub.stats().delivered, static_cast<std::uint64_t>(2));
+    // 一次 publish + 两个订阅者 -> published=1, delivered=2
+    ep.publish(ev(0x1234, 0x8001), {});
+    CHECK_EQ(ep.stats().published, static_cast<std::uint64_t>(1));
+    CHECK_EQ(ep.stats().delivered, static_cast<std::uint64_t>(2));
+    CHECK_EQ(ep.stats().dropped, static_cast<std::uint64_t>(0));
 
-    // 再发一次累积
-    pub.publish(kSpeed, 1, {});
-    CHECK_EQ(pub.stats().published, static_cast<std::uint64_t>(2));
-    CHECK_EQ(pub.stats().delivered, static_cast<std::uint64_t>(4));
+    // 另一个事件无订阅者 -> published +1, delivered 不变
+    ep.publish(ev(0x1234, 0x8002), {});
+    CHECK_EQ(ep.stats().published, static_cast<std::uint64_t>(2));
+    CHECK_EQ(ep.stats().delivered, static_cast<std::uint64_t>(2));
 
-    // 重置
-    pub.reset_stats();
-    CHECK_EQ(pub.stats().published, static_cast<std::uint64_t>(0));
-    CHECK_EQ(pub.stats().delivered, static_cast<std::uint64_t>(0));
-    CHECK_EQ(pub.stats().dropped, static_cast<std::uint64_t>(0));
+    // 未绑定 -> dropped +1
+    ep.publish(ev(0x9999, 0x8001), {});
+    CHECK_EQ(ep.stats().dropped, static_cast<std::uint64_t>(1));
+
+    // reset 清空
+    ep.reset_stats();
+    CHECK_EQ(ep.stats().published, static_cast<std::uint64_t>(0));
+    CHECK_EQ(ep.stats().delivered, static_cast<std::uint64_t>(0));
+    CHECK_EQ(ep.stats().dropped, static_cast<std::uint64_t>(0));
 
     check::end("stats");
+}
+
+// ===========================================================================
+//  SubscriptionKey 比较（A20）
+// ===========================================================================
+
+void test_key_order() {
+    if (!check::selected("key_order")) {
+        return;
+    }
+    check::begin("key_order");
+
+    const auto a = key_of(1, 1, 1);
+    const auto b = key_of(1, 1, 2);
+    const auto c = key_of(1, 2, 1);
+    const auto d = key_of(2, 1, 1);
+
+    // 比较顺序：(service, instance, eventgroup)
+    CHECK_TRUE(a < b);
+    CHECK_TRUE(b < c);
+    CHECK_TRUE(c < d);
+    CHECK_FALSE(a < a);
+
+    CHECK_TRUE(a == key_of(1, 1, 1));
+    CHECK_FALSE(a == b);
+    CHECK_TRUE(a != b);
+    CHECK_FALSE(a != key_of(1, 1, 1));
+
+    // 自身与副本相等
+    auto copy = a;
+    CHECK_TRUE(copy == a);
+
+    check::end("key_order");
 }
 
 }  // namespace
@@ -355,12 +578,16 @@ int main(int argc, char** argv) {
         check::g_filter = argv[1];
     }
 
-    test_parse();
-    test_bind();
-    test_subscribe();
+    test_service_bind();
+    test_event_bind();
+    test_subscribe_rules();
     test_unsubscribe();
-    test_publish();
+    test_publish_ok();
+    test_publish_isolation();
+    test_publish_unbound();
+    test_publish_ordering();
     test_stats();
+    test_key_order();
 
     return check::summary();
 }
