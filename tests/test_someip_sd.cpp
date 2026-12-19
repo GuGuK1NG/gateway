@@ -6,8 +6,9 @@
 //
 // 对应验收：M3.2.6_协议层返工讨论.md §1 的 A9–A18、A32–A36
 //
-// 关键 fixture 都是「合法报文」，不是随便凑的字节——
-// 金标用例的价值就在于：它同时钉住偏移、大端序、字段释义三件事。
+// 金标 fixture 是**位域测试帧**（Reserved 非 0、entry 引用 option 但 Options 为空），
+// 用来钉住偏移、大端序、字段释义三件事；它们不是"完整合法 SD 报文"，
+// 不能拿去做 Wireshark 对端验证（严格合法帧见 test_options_region）。
 
 #include "check.h"
 #include "gateway/someip/sd.h"
@@ -127,7 +128,7 @@ void test_eventgroup_entry() {
     // payload 头部
     CHECK_EQ(static_cast<unsigned>(r.flags), 0x80u);
     CHECK_TRUE((r.flags & sip::kSdFlagReboot) != 0);
-    CHECK_EQ(r.options_offset, static_cast<std::size_t>(24));   // 8 + 16
+    CHECK_EQ(r.options_offset, static_cast<std::size_t>(28));   // 12 + 16（Options 内容起点）
     CHECK_EQ(r.options_length, static_cast<std::size_t>(0));
 
     CHECK_EQ(r.entries.size(), static_cast<std::size_t>(1));
@@ -246,7 +247,7 @@ void test_multi_entry() {
     const auto r = sip::parse_sd_payload(payload);
     CHECK_TRUE(r.status == sip::SdStatus::Ok);
     CHECK_EQ(r.entries.size(), static_cast<std::size_t>(2));
-    CHECK_EQ(r.options_offset, static_cast<std::size_t>(40));   // 8 + 32
+    CHECK_EQ(r.options_offset, static_cast<std::size_t>(44));   // 12 + 32
 
     if (r.entries.size() == 2) {
         // 第 0 条是 Offer：走 Minor Version
@@ -283,7 +284,7 @@ void test_empty_entries() {
     const auto r = sip::parse_sd_payload(payload);
     CHECK_TRUE(r.status == sip::SdStatus::Ok);
     CHECK_EQ(r.entries.size(), static_cast<std::size_t>(0));
-    CHECK_EQ(r.options_offset, static_cast<std::size_t>(8));   // 8 + 0
+    CHECK_EQ(r.options_offset, static_cast<std::size_t>(12));   // 12 + 0
     CHECK_EQ(r.options_length, static_cast<std::size_t>(0));
     CHECK_EQ(static_cast<unsigned>(r.flags), 0u);
 
@@ -529,10 +530,301 @@ void test_legacy_layout_rejected() {
         const auto r = sip::parse_sd_payload(kGoldenEventgroup);
         CHECK_TRUE(r.status == sip::SdStatus::Ok);
         CHECK_EQ(r.entries.size(), static_cast<std::size_t>(1));
-        CHECK_EQ(r.options_offset, static_cast<std::size_t>(24));
+        CHECK_EQ(r.options_offset, static_cast<std::size_t>(28));
     }
 
     check::end("legacy");
+}
+
+
+// ===========================================================================
+//  Options 区间语义（回归：options_offset 必须是 Options 内容起点 12+N）
+// ===========================================================================
+
+void test_options_region() {
+    if (!check::selected("options_region")) {
+        return;
+    }
+    check::begin("options_region");
+
+    // ---- N=16, M=4：严格合法的带 Options 帧 ----
+    {
+        const auto payload = hex_of({
+            0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+            0x06, 0x00, 0x00, 0x00,   // #opt1=0 #opt2=0：本帧不引用 option
+            0x12, 0x34, 0x00, 0x01,
+            0x03, 0x00, 0xAB, 0xCD,
+            0x00, 0x0C, 0x00, 0x07,   // Reserved=0, Counter=0xC, Eventgroup=0x0007
+            0x00, 0x00, 0x00, 0x04,   // Options Length = 4
+            0xDE, 0xAD, 0xBE, 0xEF,   // Options 内容
+        });
+        CHECK_EQ(payload.size(), static_cast<std::size_t>(32));
+
+        const auto r = sip::parse_sd_payload(payload);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        CHECK_EQ(r.options_offset, static_cast<std::size_t>(28));   // 12 + 16
+        CHECK_EQ(r.options_length, static_cast<std::size_t>(4));
+        CHECK_EQ(r.options_offset + r.options_length, payload.size());
+        // 按 options_offset 读到的第一个字节，必须是 Options 内容的第一个字节
+        CHECK_EQ(static_cast<unsigned>(payload[r.options_offset]), 0xDEu);
+    }
+
+    // ---- N=0, M=4：有 Options 但没有 entries ----
+    {
+        const auto payload = hex_of({
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x04,
+            0x01, 0x02, 0x03, 0x04,
+        });
+        const auto r = sip::parse_sd_payload(payload);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        CHECK_EQ(r.entries.size(), static_cast<std::size_t>(0));
+        CHECK_EQ(r.options_offset, static_cast<std::size_t>(12));   // 12 + 0
+        CHECK_EQ(r.options_length, static_cast<std::size_t>(4));
+        CHECK_EQ(static_cast<unsigned>(payload[r.options_offset]), 0x01u);
+    }
+
+    check::end("options_region");
+}
+
+// ===========================================================================
+//  四类失败的输出契约（A35 扩展到全部错误路径）
+// ===========================================================================
+
+void test_failure_output() {
+    if (!check::selected("failure_output")) {
+        return;
+    }
+    check::begin("failure_output");
+
+    const auto check_failure = [](const sip::SdParseResult &r, sip::SdStatus expected) {
+        CHECK_TRUE(r.status == expected);
+        CHECK_TRUE(r.entries.empty());
+        CHECK_EQ(static_cast<unsigned>(r.flags), 0u);
+        CHECK_EQ(r.options_offset, static_cast<std::size_t>(0));
+        CHECK_EQ(r.options_length, static_cast<std::size_t>(0));
+    };
+
+    // TooShort
+    check_failure(sip::parse_sd_payload(hex_of({0x00, 0x00, 0x00})),
+                  sip::SdStatus::TooShort);
+
+    // BadEntriesLength
+    check_failure(sip::parse_sd_payload(hex_of({
+                      0x80, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x0F,
+                      0x00, 0x00, 0x00, 0x00,
+                  })),
+                  sip::SdStatus::BadEntriesLength);
+
+    // Truncated
+    check_failure(sip::parse_sd_payload(hex_of({
+                      0x80, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x10,
+                      0x06, 0x00, 0x01, 0x12,
+                  })),
+                  sip::SdStatus::Truncated);
+
+    // BadOptionsLength
+    {
+        auto payload = kGoldenEventgroup;
+        payload.push_back(0x00);
+        check_failure(sip::parse_sd_payload(payload), sip::SdStatus::BadOptionsLength);
+    }
+
+    check::end("failure_output");
+}
+
+// ===========================================================================
+//  边界：payload 只有 8..11 字节、N 超大
+// ===========================================================================
+
+void test_boundaries() {
+    if (!check::selected("boundaries")) {
+        return;
+    }
+    check::begin("boundaries");
+
+    // 8..11 字节：够读 N，不够读 Options Length
+    for (std::size_t len = 8; len <= 11; ++len) {
+        std::vector<std::uint8_t> payload(len, 0x00);
+        const auto r = sip::parse_sd_payload(payload);
+        CHECK_TRUE(r.status == sip::SdStatus::Truncated);
+    }
+
+    // N = 0xFFFFFFF0（16 的倍数但极大）-> 必须被拦住，不崩溃
+    {
+        const auto r = sip::parse_sd_payload(hex_of({
+            0x80, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0xF0,
+            0x00, 0x00, 0x00, 0x00,
+        }));
+        CHECK_TRUE(r.status == sip::SdStatus::Truncated);
+    }
+
+    // Reserved 字节非 0：不校验，仍然 Ok（CPSWS 7.5：接收时忽略所有 Reserved）
+    {
+        auto payload = kGoldenEventgroup;
+        payload[1] = 0xFF;
+        payload[2] = 0xAA;
+        payload[3] = 0x55;
+        const auto r = sip::parse_sd_payload(payload);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        CHECK_EQ(r.entries.size(), static_cast<std::size_t>(1));
+    }
+
+    check::end("boundaries");
+}
+
+// ===========================================================================
+//  截断扫描：金标的每个前缀都不能崩溃，且截断时必须报错
+// ===========================================================================
+
+void test_truncation_sweep() {
+    if (!check::selected("truncation_sweep")) {
+        return;
+    }
+    check::begin("truncation_sweep");
+
+    const std::size_t full = kGoldenEventgroup.size();   // 28
+    for (std::size_t len = 0; len < full; ++len) {
+        const std::vector<std::uint8_t> payload(kGoldenEventgroup.begin(),
+                                                kGoldenEventgroup.begin() +
+                                                    static_cast<std::ptrdiff_t>(len));
+        const auto r = sip::parse_sd_payload(payload);
+        // 截断帧一律不能返回 Ok
+        CHECK_TRUE(r.status != sip::SdStatus::Ok);
+        CHECK_TRUE(r.entries.empty());
+    }
+
+    // 完整帧才是 Ok
+    {
+        const auto r = sip::parse_sd_payload(kGoldenEventgroup);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        CHECK_EQ(r.entries.size(), static_cast<std::size_t>(1));
+    }
+
+    check::end("truncation_sweep");
+}
+
+// ===========================================================================
+//  entry[3] 的 4 位拆分极值
+// ===========================================================================
+
+void test_bitfields() {
+    if (!check::selected("bitfields")) {
+        return;
+    }
+    check::begin("bitfields");
+
+    struct Case {
+        unsigned packed;
+        unsigned opt1;
+        unsigned opt2;
+    };
+    const Case cases[] = {
+        {0x00, 0, 0},   {0x0F, 0, 15},  {0xF0, 15, 0},
+        {0xFF, 15, 15}, {0x12, 1, 2},
+    };
+
+    for (const auto &c : cases) {
+        auto payload = kGoldenEventgroup;
+        payload[8 + 3] = static_cast<std::uint8_t>(c.packed);
+        const auto r = sip::parse_sd_payload(payload);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        if (r.entries.size() == 1) {
+            CHECK_EQ(static_cast<unsigned>(r.entries[0].number_of_options_1), c.opt1);
+            CHECK_EQ(static_cast<unsigned>(r.entries[0].number_of_options_2), c.opt2);
+        }
+    }
+
+    // Service 金标也要断言 opt 拆分
+    {
+        const auto r = sip::parse_sd_payload(kGoldenFindService);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        if (r.entries.size() == 1) {
+            CHECK_EQ(static_cast<unsigned>(r.entries[0].number_of_options_1), 1u);
+            CHECK_EQ(static_cast<unsigned>(r.entries[0].number_of_options_2), 0u);
+        }
+    }
+
+    check::end("bitfields");
+}
+
+// ===========================================================================
+//  sd_is_stop：FindService 的 TTL 无意义
+// ===========================================================================
+
+void test_find_service_ttl() {
+    if (!check::selected("find_service_ttl")) {
+        return;
+    }
+    check::begin("find_service_ttl");
+
+    // FindService + TTL=0：不能判定为"停止"
+    {
+        const auto payload = hex_of({
+            0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+            0x00, 0x00, 0x00, 0x10,
+            0x12, 0x34, 0xFF, 0xFF,
+            0xFF, 0x00, 0x00, 0x00,   // TTL = 0
+            0x00, 0x01, 0x02, 0x03,
+            0x00, 0x00, 0x00, 0x00,
+        });
+        const auto r = sip::parse_sd_payload(payload);
+        CHECK_TRUE(r.status == sip::SdStatus::Ok);
+        if (r.entries.size() == 1) {
+            CHECK_EQ(r.entries[0].ttl, 0u);
+            CHECK_FALSE(sip::sd_is_stop(r.entries[0]));   // FindService 的 TTL 被忽略
+        }
+    }
+
+    // 对照：OfferService + TTL=0 才是"停止"
+    {
+        auto entry = sip::SdEntry{};
+        entry.type = sip::kSdEntryOfferService;
+        entry.ttl = 0;
+        CHECK_TRUE(sip::sd_is_stop(entry));
+    }
+    {
+        auto entry = sip::SdEntry{};
+        entry.type = sip::kSdEntryFindService;
+        entry.ttl = 0;
+        CHECK_FALSE(sip::sd_is_stop(entry));
+    }
+
+    check::end("find_service_ttl");
+}
+
+// ===========================================================================
+//  is_sd_message：判定一条 Message 是不是 SD 报文
+// ===========================================================================
+
+void test_is_sd_message() {
+    if (!check::selected("is_sd_message")) {
+        return;
+    }
+    check::begin("is_sd_message");
+
+    sip::Message m;
+    m.header.message_id = sip::kSdMessageId;
+    m.header.message_type = sip::MessageType::Notification;
+    CHECK_TRUE(sip::is_sd_message(m));
+
+    m.header.message_type = sip::MessageType::Request;
+    CHECK_FALSE(sip::is_sd_message(m));
+
+    m.header.message_type = sip::MessageType::Notification;
+    m.header.message_id = sip::MessageId{0x1234, 0x8100};
+    CHECK_FALSE(sip::is_sd_message(m));
+
+    m.header.message_id = sip::MessageId{0xFFFF, 0x0001};
+    CHECK_FALSE(sip::is_sd_message(m));
+
+    check::end("is_sd_message");
 }
 
 }  // namespace
@@ -551,6 +843,13 @@ int main(int argc, char** argv) {
     test_unknown_type();
     test_ttl();
     test_legacy_layout_rejected();
+    test_options_region();
+    test_failure_output();
+    test_boundaries();
+    test_truncation_sweep();
+    test_bitfields();
+    test_find_service_ttl();
+    test_is_sd_message();
 
     return check::summary();
 }

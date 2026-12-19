@@ -125,7 +125,13 @@ constexpr bool is_eventgroup_entry(std::uint8_t type) noexcept {
 inline constexpr std::uint32_t kSdTtlInfinite = 0xFFFFFFu;
 inline constexpr std::uint8_t kSdFlagReboot = 0x80u;
 
-inline constexpr std::size_t kSdHeaderSize = 8;    // Flags(1) + Reserved(3) + EntriesLength(4)
+/// payload 相对偏移（**不含** 16 字节 SOME/IP 头）：
+///   [0] Flags  [1..3] Reserved  [4..7] Entries Length  -> 共 8 字节
+inline constexpr std::size_t kSdPayloadPreambleSize = 8;
+
+/// 兼容旧名。含义同上：payload 前导区大小。
+inline constexpr std::size_t kSdHeaderSize = kSdPayloadPreambleSize;
+
 inline constexpr std::size_t kSdEntrySize = 16;
 
 // ---------------------------------------------------------------------------
@@ -164,10 +170,33 @@ enum class SdStatus {
 struct SdParseResult {
     SdStatus status = SdStatus::Ok;
     std::uint8_t flags = 0;           // 原始 Flags 字节；reboot 见 (flags & kSdFlagReboot)
-    std::size_t options_offset = 0;   // = 12 + entries_len；失败时为 0
-    std::size_t options_length = 0;   // = M；失败时为 0
+
+    /// **Options 内容起点**（不是 Options Length 字段的偏移）。
+    ///   = 8 + entries_len + 4 = **12 + entries_len**
+    /// 失败时为 0。
+    ///
+    /// 易错点：8 + entries_len 指向的是 4 字节的 Options Length 字段本身，
+    /// 不是 Options 内容。M3.2.9 要按 options_offset 读 options_length 个字节，
+    /// 用错会"静默读到长度字段的 4 字节 + 前 M-4 个 option 字节"，不崩溃但解析错。
+    std::size_t options_offset = 0;
+
+    /// Options 区字节数（= payload 里 Options Length 字段的值）。失败时为 0。
+    std::size_t options_length = 0;
+
     std::vector<SdEntry> entries;
 };
+
+/// 判定一条 SOME/IP 报文是不是 SD 报文。
+///
+/// 三件事同时成立才算：Message ID == 0xFFFF:0x8100、Message Type == NOTIFICATION。
+/// （不额外校验 protocol/interface version：那是 decode 层的职责。）
+///
+/// M3.2.9 / core 用这个，别各处重复写 0xFFFF8100 魔数。
+inline bool is_sd_message(const Message &message) noexcept {
+    return message.header.message_id.service == kSdServiceId &&
+           message.header.message_id.member == kSdMethodId &&
+           message.header.message_type == kSdMessageType;
+}
 
 /// 解析 SD 报文的 payload（**不含 16 字节 SOME/IP 头**）。
 ///
@@ -186,6 +215,9 @@ struct SdParseResult {
 /// 失败语义：status 非 Ok 时，entries 为空、flags/options_offset/options_length 全为 0。
 ///          **不保留半成品**——调用方不该从失败结果里读到任何有效数据。
 ///
+/// 成功时：options_offset = **12 + N**（Options 内容起点）、options_length = M。
+///         注意 8 + N 是 Options Length 字段本身的偏移，不是内容起点。
+///
 /// 边界条件：
 ///   - N == 0 是合法的（空 entries 数组），返回 Ok + 空 entries
 ///   - N == 0xFFFFFFFF 必须被 ② 拦住（0xFFFFFFFF % 16 = 15）
@@ -197,9 +229,19 @@ struct SdParseResult {
 ///       会直接 terminate，与"返回状态码、不抛异常"的契约自相矛盾。
 SdParseResult parse_sd_payload(const std::vector<std::uint8_t> &payload);
 
-/// TTL == 0：该 entry 表示"停止"（退订 / 服务下线 / 订阅被拒，由 type 区分）。
+/// 该 entry 是否表示"停止"（退订 / 服务下线 / 订阅被拒）。
+///
+/// 契约：
+///   - 0x01 OfferService        + TTL=0 -> StopOfferService（服务下线）
+///   - 0x06 SubscribeEventgroup + TTL=0 -> StopSubscribeEventgroup（退订）
+///   - 0x07 SubscribeAck        + TTL=0 -> SubscribeEventgroupNack（订阅被拒）
+///   - **0x00 FindService 的 TTL 无意义**（规范要求接收方忽略其值），恒返回 false
+///
 /// 本模块只提供判定，不执行任何动作。
 constexpr bool sd_is_stop(const SdEntry &entry) noexcept {
+    if (entry.type == kSdEntryFindService) {
+        return false;   // FindService 的 TTL 不使用，不能当成"停止"
+    }
     return entry.ttl == 0;
 }
 
