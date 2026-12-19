@@ -47,3 +47,7 @@ add_test(NAME someip.event COMMAND test_someip_event)
 add_executable(test_someip_framer test_someip_framer.cpp)
 target_link_libraries(test_someip_framer PRIVATE gateway_someip)
 add_test(NAME someip.framer COMMAND test_someip_framer)
+
+add_executable(test_someip_sd test_someip_sd.cpp)
+target_link_libraries(test_someip_sd PRIVATE gateway_someip)
+add_test(NAME someip.sd COMMAND test_someip_sd)
