@@ -1,9 +1,9 @@
 // SOME/IP 事件发布实现（M3.2.6c 返工）
 //
-// 契约见 include/gateway/someip/event.h 与 M3.2.6_协议层返工讨论.md §4。
+// 契约见 include/gateway/someip/event.h 与 docs/M3.2.6_协议层返工讨论.md §4。
 //
 // ===========================================================================
-//  实现要点（契约见 event.h 与 M3.2.6_协议层返工讨论.md §4）：
+//  实现要点（契约见 event.h 与 docs/M3.2.6_协议层返工讨论.md §4）：
 //    - NOTIFICATION 的 Client ID / Session ID 恒为 0（SWS_CM_10291）
 //    - 订阅键是 {service, instance, eventgroup} 三元组
 //    - interface_version 按服务绑定，publish 不再由调用方传
@@ -37,13 +37,13 @@ bool operator!=(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept
 EventPublisher::EventPublisher(Options options) : opts_(options) {}
 
 bool EventPublisher::bind_service(std::uint16_t service, std::uint8_t interface_version) {
-    if(service == 0xFFFF){
+    if(!in_range(service, kMinServiceId, kMaxServiceId)){
         return false;
     }
     if(services_.find(service)!= services_.end()){
         return false;
     }
-    if(opts_.local_instance == 0xFFFF || opts_.local_instance == 0x0000){
+    if(!in_range(opts_.local_instance, kMinInstanceId, kMaxInstanceId)){
         return false;
     }
     services_[service] = ServiceBinding{interface_version, opts_.local_instance};
@@ -65,6 +65,12 @@ std::size_t EventPublisher::service_count() const noexcept {
 bool EventPublisher::bind_event(MessageId event, std::uint16_t eventgroup) {
     auto it = services_.find(event.service);
     if(it == services_.end()){
+        return false;
+    }
+    if(!in_range(event.member, kMinEventId, kMaxEventId)){
+        return false;
+    }
+    if(!in_range(eventgroup, kMinEventgroupId, kMaxEventgroupId)){
         return false;
     }
     auto evgroup = events_.find(event.value());
@@ -98,10 +104,28 @@ bool EventPublisher::subscribe(base::PeerId peer, const SubscriptionKey &key) {
     if(!base::is_valid_peer_id(peer)||peer == base::kInvalidPeerId){
         return false;
     }
-    if(key.instance == 0xFFFF){
+    auto sit = services_.find(key.service);
+    if(sit == services_.end()){
         return false;
     }
-    if(services_.find(key.service)== services_.end()){
+    // 订阅必须指向该服务绑定的本地实例（0xFFFF 通配 / 0x0000 保留 / 其它值都拒绝）
+    if(key.instance != sit->second.instance){
+        return false;
+    }
+    if(!in_range(key.eventgroup, kMinEventgroupId, kMaxEventgroupId)){
+        return false;
+    }
+    // 组必须真实存在：至少有一个事件绑定在 (service, instance, eventgroup) 上
+    bool group_exists = false;
+    for(const auto& e : events_){
+        if(static_cast<std::uint16_t>(e.first >> 16) == key.service &&
+           e.second.instance == key.instance &&
+           e.second.eventgroup == key.eventgroup){
+            group_exists = true;
+            break;
+        }
+    }
+    if(!group_exists){
         return false;
     }
     subscribers_[key].insert(peer);

@@ -1,6 +1,6 @@
 // SOME/IP 服务端实现（M3.2.6a 返工：服务级 Interface Version）
 //
-// 契约见 include/gateway/someip/service.h 与 M3.2.6_协议层返工讨论.md §2。
+// 契约见 include/gateway/someip/service.h 与 docs/M3.2.6_协议层返工讨论.md §2。
 //
 // 路由判定顺序（不可变）：
 //   ① 报文类型分流
@@ -17,7 +17,7 @@
 //   no_return_errors 其中**校验失败**的子集（handler 抛异常不算，那是执行失败）
 //   ignored          非 REQUEST / 非 no-return 的其它类型
 //
-// M3.2.2 已验收（104 checks）；M3.2.6a 返工为服务级版本。
+// M3.2.2 原 104 checks；M3.2.6a 返工为服务级版本后 172 checks（+ 6c 收尾的 ID 范围用例）。
 
 #include "gateway/someip/service.h"
 
@@ -62,7 +62,7 @@ Message make_response(const Message &request, const MethodResult &result) {
 bool ServiceServer::register_service(std::uint16_t service,
                                      std::uint8_t interface_version) {
     // 保留服务不可注册；已存在的服务无论版本异同都拒绝（版本不可变）。
-    if (service == kReservedServiceId) {
+    if (service> kMaxServiceId||service<kMinServiceId) {
         return false;
     }
     if (services_.find(service) != services_.end()) {
@@ -94,7 +94,10 @@ bool ServiceServer::register_method(std::uint16_t service, std::uint16_t member,
     if (services_.find(service) == services_.end()) {
         return false;
     }
-    if (service == kReservedServiceId) {
+    if (service> kMaxServiceId||service < kMinServiceId) {
+        return false;
+    }
+    if(member < kMinMethodId || member > kMaxMethodId) {
         return false;
     }
     if (!handler) {

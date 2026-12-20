@@ -94,7 +94,9 @@ inline int summary() {
         /* 按值捕获，不用 const auto&                                         \
          * 原因：若实参是「临时对象的成员」（如 opt().value 或 ptr_temp->x）， \
          * 绑定 const 引用不会延长临时对象的生命周期，比较时读到的是垃圾值。  \
-         * 按值拷贝让这个陷阱不可能再出现（本项目测试里都是可拷贝的小类型）。 */ \
+         * 按值拷贝让这个陷阱不可能再出现。                                   \
+         * 代价/边界：要求实参可拷贝（不要传 atomic/unique_ptr/mutex）；      \
+         * 也不要用 CHECK_EQ("a", "a") —— auto 会把字符数组退化成指针，比的是地址。 */ \
         const auto check_lhs_ = (a);                                          \
         const auto check_rhs_ = (b);                                          \
         if (check_lhs_ == check_rhs_) {                                       \

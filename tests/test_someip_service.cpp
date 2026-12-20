@@ -4,7 +4,7 @@
 //   ~/build/debug/tests/test_someip_service
 //   ~/build/debug/tests/test_someip_service route_errors   # 只跑名字含该子串的用例
 //
-// 对应用户验收：M3.2.6_协议层返工讨论.md §1 的 A1–A8、A29–A31
+// 对应用户验收：docs/M3.2.6_协议层返工讨论.md §1 的 A1–A8、A29–A31、A43/A44/A48
 
 #include "check.h"
 #include "gateway/someip/service.h"
@@ -307,6 +307,10 @@ void test_route_errors() {
             CHECK_TRUE(resp->header.message_type == sip::MessageType::Error);
             CHECK_TRUE(resp->header.return_code == sip::ReturnCode::WrongInterfaceVersion);
             CHECK_TRUE(resp->header.request_id == req.header.request_id);
+            // A30 的真正判别点：服务版本是 2，请求版本是 1——
+            // 错误响应必须回显**请求的** 1，而不是回填服务的 2
+            CHECK_EQ(static_cast<unsigned>(resp->header.interface_version), 1u);
+            CHECK_EQ(static_cast<unsigned>(resp->header.protocol_version), sip::kProtocolVersion);
         }
     }
 
@@ -586,6 +590,58 @@ void test_stats() {
     check::end("stats");
 }
 
+// ===========================================================================
+//  保留 ID 与有效范围（A43、A44）
+// ===========================================================================
+
+void test_id_ranges() {
+    if (!check::selected("id_ranges")) {
+        return;
+    }
+    check::begin("id_ranges");
+
+    sip::ServiceServer srv;
+
+    // A43: Service ID 0x0000 保留、0xFFFF 保留（SD）；只有 0x0001..0xFFFE 可注册
+    CHECK_FALSE(srv.register_service(0x0000, 1));
+    CHECK_FALSE(srv.register_service(sip::kReservedServiceId, 1));
+    CHECK_EQ(srv.service_count(), static_cast<std::size_t>(0));
+    CHECK_TRUE(srv.register_service(0x0001, 1));
+    CHECK_TRUE(srv.register_service(0xFFFE, 1));
+    CHECK_EQ(srv.service_count(), static_cast<std::size_t>(2));
+
+    // A44: Method ID 只有 0x0001..0x7FFF；0x0000 保留、0x8000+ 是 Event ID 空间
+    CHECK_FALSE(srv.register_method(0x0001, 0x0000, handler_returning({})));
+    CHECK_FALSE(srv.register_method(0x0001, 0x8000, handler_returning({})));
+    CHECK_FALSE(srv.register_method(0x0001, 0xFFFF, handler_returning({})));
+    CHECK_EQ(srv.method_count(), static_cast<std::size_t>(0));
+    CHECK_TRUE(srv.register_method(0x0001, 0x0001, handler_returning(bytes_of({0x01}))));
+    CHECK_TRUE(srv.register_method(0x0001, 0x7FFF, handler_returning(bytes_of({0x02}))));
+    CHECK_EQ(srv.method_count(), static_cast<std::size_t>(2));
+
+    // 0x0000 服务的请求 -> UnknownService（不是 UnknownMethod）
+    {
+        const auto resp = srv.handle(make_request(0x0000, 0x0001, 1));
+        CHECK_TRUE(resp.has_value());
+        if (resp.has_value()) {
+            CHECK_TRUE(resp->header.message_type == sip::MessageType::Error);
+            CHECK_TRUE(resp->header.return_code == sip::ReturnCode::UnknownService);
+        }
+    }
+
+    // 边界成员 0x7FFF 可正常调用
+    {
+        const auto resp = srv.handle(make_request(0x0001, 0x7FFF, 1));
+        CHECK_TRUE(resp.has_value());
+        if (resp.has_value()) {
+            CHECK_TRUE(resp->header.message_type == sip::MessageType::Response);
+            CHECK_TRUE(resp->header.return_code == sip::ReturnCode::Ok);
+        }
+    }
+
+    check::end("id_ranges");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -602,6 +658,7 @@ int main(int argc, char** argv) {
     test_ignore();
     test_exceptions();
     test_stats();
+    test_id_ranges();
 
     return check::summary();
 }

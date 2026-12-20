@@ -4,7 +4,7 @@
 //   ~/build/debug/tests/test_someip_sd
 //   ~/build/debug/tests/test_someip_sd eventgroup_entry   # 只跑名字含该子串的用例
 //
-// 对应验收：M3.2.6_协议层返工讨论.md §1 的 A9–A18、A32–A36
+// 对应验收：docs/M3.2.6_协议层返工讨论.md §1 的 A9–A18、A32–A36
 //
 // 金标 fixture 是**位域测试帧**（Reserved 非 0、entry 引用 option 但 Options 为空），
 // 用来钉住偏移、大端序、字段释义三件事；它们不是"完整合法 SD 报文"，

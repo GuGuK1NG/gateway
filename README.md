@@ -2,7 +2,7 @@
 
 RK3568 车载 CAN-以太网网关。当前进度：**M3.2.6 协议层返工完成，下一步 M3.2.7 整合**。
 
-> 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。已完成/未完成能力见文末「已实现矩阵」。
+> 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
 ---
 
@@ -11,15 +11,23 @@ RK3568 车载 CAN-以太网网关。当前进度：**M3.2.6 协议层返工完�
 ```
 gateway/
 ├── CMakeLists.txt
-├── cmake/
-│   └── toolchain-aarch64.cmake     交叉编译配置
-├── include/gateway/base/
-│   └── spsc_queue.h                ← 你要实现的东西
-└── tests/
-    ├── check.h                     极简测试框架（不依赖 GTest）
-    ├── test_spsc_queue.cpp         ← 你的验收标准
-    └── CMakeLists.txt
+├── ARCHITECTURE.md              分层 / 线程归属 / 依赖规则 / ADR（稳定文档）
+├── docs/                        设计、规划、学习文档（全部入 git）
+├── cmake/toolchain-aarch64.cmake
+├── include/gateway/
+│   ├── base/                    无锁队列、线程池、PeerId
+│   ├── can/                     SocketCAN、采集管线、DBC
+│   ├── net/                     TcpServer（epoll）
+│   └── someip/                  message / service / client / event / framer / sd
+├── src/{can,net,someip}/        对应实现
+├── app/                         demo（文本分发；SOME/IP 整合在 M3.2.7）
+├── tests/                       check.h + 13 个套件
+├── scripts/                     check.sh、E2E、抓包、vcan 配置
+└── bench/                       SPSC 吞吐基准
 ```
+
+> 学习文档与逐步需求在 `docs/`：`M1.1…M3.2.x` 系列。
+> 项目总纲见 [ARCHITECTURE.md](ARCHITECTURE.md)，进度与「已实现/未实现」见文末。
 
 ---
 
@@ -183,29 +191,7 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 - 开测前看 `load average`：>1 说明有别的进程在抢 CPU（VSCode 的 cpptools、mysqld、redis 都算）
 - 真正可信的数字应该到 RK3568 板子上测——那才是目标平台
 
----
-
----
-
-## 思考题（实现前先想清楚，面试会问）
-
-1. 为什么 `Capacity` 必须是 2 的幂？如果允许任意容量、用 `%` 取模，会付出什么代价？
-2. 两个游标如果放在相邻内存会怎样？你打算怎么验证「确实发生了 false sharing」——用什么工具、看哪个指标？
-3. `head`/`tail` 之间的读写该用哪个 `memory_order`？为什么 producer 的 store 用 `release`、consumer 的 load 用 `acquire` 就够了？什么情况下**必须**用 `seq_cst`？
-4. 为什么 `size()` 在并发下只能是近似值？如果要求精确，要付什么代价？
-5. 队列析构时，缓冲区里还没被 pop 走的元素由谁析构？如果不管会怎样（用 `std::string` 试一次就知道）。
-6. 游标用什么类型？`uint32_t` 在什么情况下会溢出？溢出后队列会出什么错？
-
----
-
-## 常见报错
-
-| 现象 | 原因 |
-|---|---|
-| `static assertion failed: Capacity 必须是 2 的幂` | 模板参数传了非 2 的幂 |
-| 测试卡住不动 | 生产者/消费者自旋死等；先看是不是满/空判定写反了 |
-| `double free` / `use-after-free` | 元素析构管了两遍：`push` 时没转移所有权，或 `pop` 时没销毁 |
-| TSan 报 race 在 `size()` | `size()` 读了非原子变量，要用原子加载 |
+> M1.1 的思考题与常见报错已归档到 [`docs/README历史_M1.1思考题.md`](docs/README历史_M1.1思考题.md)。
 
 ---
 
@@ -227,6 +213,12 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | Wireshark 抓包验证 | ⏳ M3.2.7 |
 
 > ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「符合 SOME/IP over TCP 规范」「支持 4 字节对齐」——这三项目前都没有。
+>
+> 补充说明：
+> - `ServiceClient` 目前只被单元测试使用，**尚未接入产品链路**（M3.2.9 接 SD 客户端 / probe 工具）。
+> - M3.2.7 的事件投递用**静态订阅演示模式**（`--static-subscribe`，连接即视为配置好的订阅者）；
+>   它是"无 SD 的静态服务连接"部署形态的演示，**不是** SD 动态订阅——SD 在 M3.2.9。
+> - 静态订阅的论证依据是 AUTOSAR 静态服务连接（SWS_CM_02201/02202/02203：静态连接绕过服务发现），不是"我们没时间做 SD"。
 
 ---
 
@@ -243,9 +235,9 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 - [x] **整合：CAN → 解码 → TCP 分发**（端到端 3 场景）
 - [ ] **M3.2 SOME/IP**（当前）
   - [x] **M3.2.1 报文编解码**（207 checks · ASan/UBSan 零告警 · 大端序/边界检查/四类解码错误）
-  - [x] **M3.2.2 服务端方法分发**（172 checks · **服务级** Interface Version · 四步路由/异常隔离）〔6a 返工〕
+  - [x] **M3.2.2 服务端方法分发**（193 checks · **服务级** Interface Version · 四步路由/异常隔离 · ID 范围校验）〔6a 返工 + 收尾〕
   - [x] **M3.2.3 客户端请求管理**（141 checks · Session 回绕/超时/响应匹配）
-  - [x] **M3.2.4 事件订阅与发布**（174 checks · 三元组订阅键 / Client ID=0 / 服务级版本）〔6c 返工〕
+  - [x] **M3.2.4 事件订阅与发布**（196 checks · 三元组订阅键 / Client ID=0 / 服务级版本 / 订阅校验）〔6c 返工 + 收尾〕
   - [x] **M3.2.5 SOME/IP 流式分帧**（106 checks · 粘包/半包/长度损坏不可恢复）
   - [x] **M3.2.6b SOME/IP-SD 解析**（269 checks · 两种 Entry 分流 / 金标 / 四类错误 / 截断扫描）
   - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（下一步）

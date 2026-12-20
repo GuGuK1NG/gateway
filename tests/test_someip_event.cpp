@@ -4,7 +4,7 @@
 //   ~/build/debug/tests/test_someip_event
 //   ~/build/debug/tests/test_someip_event publish_isolation   # 只跑名字含该子串的用例
 //
-// 对应验收：M3.2.6_协议层返工讨论.md §1 的 A19–A28、A37–A42
+// 对应验收：docs/M3.2.6_协议层返工讨论.md §1 的 A19–A28、A37–A42、A45–A47
 
 #include "check.h"
 #include "gateway/someip/event.h"
@@ -75,8 +75,16 @@ void test_service_bind() {
         CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x1234)), 3u);
     }
 
-    // 保留服务
+    // 保留服务 0x0000 与 0xFFFF
+    CHECK_FALSE(ep.bind_service(0x0000, 1));
     CHECK_FALSE(ep.bind_service(0xFFFF, 1));
+
+    // 边界：0xFFFE 是允许的最大 Service ID
+    {
+        sip::EventPublisher edge{sip::EventPublisher::Options{1}};
+        CHECK_TRUE(edge.bind_service(0xFFFE, 1));
+        CHECK_EQ(edge.service_count(), static_cast<std::size_t>(1));
+    }
 
     // local_instance 非法
     {
@@ -119,6 +127,18 @@ void test_event_bind() {
 
     CHECK_TRUE(ep.bind_service(0x1234, 2));
 
+    // A45：Event ID 必须在 0x8000..0xFFFE；0x0000 保留、0x0001..0x7FFF 是方法空间、0xFFFF 保留
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x0000), 0x0001));
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x0001), 0x0001));
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x7FFF), 0x0001));
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0xFFFF), 0x0001));
+    CHECK_FALSE(ep.eventgroup_of(ev(0x1234, 0x8001)).has_value());
+
+    // A46：eventgroup 必须是 0x0001..0xFFFE；0x0000 保留、0xFFFF = All Eventgroups
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x8001), 0x0000));
+    CHECK_FALSE(ep.bind_event(ev(0x1234, 0x8001), 0xFFFF));
+    CHECK_FALSE(ep.eventgroup_of(ev(0x1234, 0x8001)).has_value());
+
     // 正常绑定
     CHECK_TRUE(ep.bind_event(ev(0x1234, 0x8001), 0x0001));
     CHECK_TRUE(ep.eventgroup_of(ev(0x1234, 0x8001)).has_value());
@@ -130,9 +150,7 @@ void test_event_bind() {
 
     // A39：同一事件改绑不同 group -> false，绑定不变
     CHECK_FALSE(ep.bind_event(ev(0x1234, 0x8001), 0x0002));
-    // 注意：先存成具名变量再断言。
-    // 直接写 CHECK_EQ(ep.eventgroup_of(...)->second, ...) 会悬空——
-    // CHECK_EQ 把参数绑定到 const 引用，而 `临时optional->member` 不延长临时对象生命周期。
+    // 先存成具名变量再断言，避免在一行里对同一个临时 optional 调两次
     const auto after_rebind = ep.eventgroup_of(ev(0x1234, 0x8001));
     CHECK_TRUE(after_rebind.has_value());
     if (after_rebind.has_value()) {
@@ -170,6 +188,18 @@ void test_event_bind() {
         CHECK_EQ(static_cast<unsigned>(*ep.service_version(0x1234)), 2u);
     }
 
+    // 边界：Event ID 0xFFFE / eventgroup 0xFFFE 是允许的最大值
+    {
+        sip::EventPublisher edge{sip::EventPublisher::Options{1}};
+        CHECK_TRUE(edge.bind_service(0x1234, 1));
+        CHECK_TRUE(edge.bind_event(ev(0x1234, 0xFFFE), 0xFFFE));
+        const auto info = edge.eventgroup_of(ev(0x1234, 0xFFFE));
+        CHECK_TRUE(info.has_value());
+        if (info.has_value()) {
+            CHECK_EQ(info->second, 0xFFFE);
+        }
+    }
+
     check::end("event_bind");
 }
 
@@ -194,8 +224,17 @@ void test_subscribe_rules() {
     CHECK_FALSE(ep.subscribe(base::kInvalidPeerId, key_of(0x1234, 1, 0x0001)));
     CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
 
-    // A37：instance == 0xFFFF（通配只属于 FindService）
+    // A37：实例必须等于该服务绑定的本地实例（1）。
+    // 0xFFFF 是 FindService 通配、0x0000 保留、其它具体值都不是本地实例 —— 全部拒绝。
     CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 0xFFFF, 0x0001)));
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 0x0000, 0x0001)));
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 2, 0x0001)));
+    CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
+
+    // A47：eventgroup 必须是 0x0001..0xFFFE 且已绑定事件（不能是保留值/不存在的组）
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 1, 0x0000)));
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 1, 0xFFFF)));
+    CHECK_FALSE(ep.subscribe(p1, key_of(0x1234, 1, 0x0009)));
     CHECK_EQ(ep.total_subscriptions(), static_cast<std::size_t>(0));
 
     // A37：服务未绑定
@@ -391,18 +430,19 @@ void test_publish_isolation() {
         }
     }
 
-    // A22：订阅了错误的 instance -> 收不到
+    // A22：订阅非本地实例必须被拒绝（不能登记"永远收不到"的死订阅）
     {
         const auto pc = peer_of(3);
-        CHECK_TRUE(ep.subscribe(pc, key_of(0x1111, 2, 0x0001)));   // instance 2，但事件绑在 instance 1
+        CHECK_FALSE(ep.subscribe(pc, key_of(0x1111, 2, 0x0001)));   // instance 2，本地实例是 1
+        CHECK_FALSE(ep.is_subscribed(pc, key_of(0x1111, 2, 0x0001)));
         const auto d = ep.publish(ev(0x1111, 0x8001), {});
-        CHECK_EQ(d.size(), static_cast<std::size_t>(1));
+        CHECK_EQ(d.size(), static_cast<std::size_t>(1));            // 仍只投给已订阅的 pa
         if (d.size() == 1) {
-            CHECK_TRUE(d[0].peer != pc);
+            CHECK_EQ(d[0].peer, pa);
         }
     }
 
-    // 同一服务同一 group、不同 instance 的两个订阅者互不影响
+    // 同一服务同一 group、本地实例的订阅正常；非本地实例的订阅被拒
     {
         sip::EventPublisher ep2{sip::EventPublisher::Options{1}};
         CHECK_TRUE(ep2.bind_service(0x1111, 1));
@@ -410,7 +450,7 @@ void test_publish_isolation() {
         const auto x = peer_of(10);
         const auto y = peer_of(11);
         CHECK_TRUE(ep2.subscribe(x, key_of(0x1111, 1, 0x0001)));
-        CHECK_TRUE(ep2.subscribe(y, key_of(0x1111, 7, 0x0001)));
+        CHECK_FALSE(ep2.subscribe(y, key_of(0x1111, 7, 0x0001)));
         const auto d = ep2.publish(ev(0x1111, 0x8001), {});
         CHECK_EQ(d.size(), static_cast<std::size_t>(1));
         if (d.size() == 1) {

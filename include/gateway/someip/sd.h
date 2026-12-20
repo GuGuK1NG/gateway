@@ -89,7 +89,7 @@ namespace gateway::someip {
 //  报文身份
 // ---------------------------------------------------------------------------
 
-inline constexpr std::uint16_t kSdServiceId = 0xFFFF;
+inline constexpr std::uint16_t kSdServiceId = kReservedServiceId;  // 0xFFFF，见 message.h
 inline constexpr std::uint16_t kSdMethodId = 0x8100;
 inline constexpr MessageId kSdMessageId{kSdServiceId, kSdMethodId};
 

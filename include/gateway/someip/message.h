@@ -57,6 +57,47 @@ inline constexpr std::uint16_t kSessionIdMin = 0x0001;
 inline constexpr std::uint16_t kSessionIdMax = 0xFFFF;
 
 // ---------------------------------------------------------------------------
+//  ID 保留值与有效范围（SOME/IP 规范）
+// ---------------------------------------------------------------------------
+//
+// 所有模块统一引用这里，不要在 service.cpp / event.cpp / sd.h 各处硬编码 0xFFFF。
+//
+//   Service ID      : 0x0001 - 0xFFFE 有效；0x0000 保留；0xFFFF 保留（SD/魔数）
+//   Instance ID     : 0x0001 - 0xFFFE 有效；0x0000 保留；0xFFFF 通配（仅 FindService）
+//   Method ID       : 0x0001 - 0x7FFF 有效（0x0000 保留）
+//   Event ID        : 0x8000 - 0xFFFE 有效（0xFFFF 保留；0x8100 是 SD）
+//   Eventgroup ID   : 0x0001 - 0xFFFE 有效；0x0000 保留；0xFFFF = All Eventgroups
+//
+// 注：本项目的 ServiceServer / EventPublisher 按这些范围做注册/绑定校验；
+//     SD 解析器（sd.h）只解析字节，不做范围校验（由 M3.2.9 消费时决定）。
+
+inline constexpr std::uint16_t kMinServiceId = 0x0001;
+inline constexpr std::uint16_t kMaxServiceId = 0xFFFE;
+/// 保留服务 ID（SD / Magic Cookie 占用）
+inline constexpr std::uint16_t kReservedServiceId = 0xFFFF;
+
+inline constexpr std::uint16_t kMinInstanceId = 0x0001;
+inline constexpr std::uint16_t kMaxInstanceId = 0xFFFE;
+/// 通配实例（仅 FindService 合法）
+inline constexpr std::uint16_t kWildcardInstanceId = 0xFFFF;
+
+inline constexpr std::uint16_t kMinMethodId = 0x0001;
+inline constexpr std::uint16_t kMaxMethodId = 0x7FFF;
+
+inline constexpr std::uint16_t kMinEventId = 0x8000;
+inline constexpr std::uint16_t kMaxEventId = 0xFFFE;
+
+inline constexpr std::uint16_t kMinEventgroupId = 0x0001;
+inline constexpr std::uint16_t kMaxEventgroupId = 0xFFFE;
+/// 通配 eventgroup（All Eventgroups，仅 SD 的 FindService 等场景语义）
+inline constexpr std::uint16_t kAllEventgroups = 0xFFFF;
+
+/// 判断某个 ID 是否落在有效范围（区间两端均含）
+constexpr bool in_range(std::uint16_t id, std::uint16_t lo, std::uint16_t hi) noexcept {
+    return id >= lo && id <= hi;
+}
+
+// ---------------------------------------------------------------------------
 //  Message Type
 // ---------------------------------------------------------------------------
 

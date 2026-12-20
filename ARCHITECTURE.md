@@ -1,7 +1,8 @@
 # 架构总纲
 
-> **这是稳定文档，不是步骤指引。** 步骤和需求看 `M3.2.x_*.md`，这里只写不随功能变化的结构性结论。
+> **这是稳定文档，不是步骤指引。** 步骤和需求看 `docs/M3.2.x_*.md`，这里只写不随功能变化的结构性结论。
 > 新增模块、改依赖方向、改线程模型时，必须同步更新本文。
+> 设计/规划/学习文档统一在 `docs/`（已入 git）。
 
 最后更新：2026-12-18（M3.2.6 协议返工前）
 
@@ -94,7 +95,11 @@
 ### 传输层的约束
 
 `TcpServer::send()` 由文档保证线程安全（内部有锁），所以 core 产出的 `Outbound` 可以由主线程直接调用发送。
-**但反方向不成立**：`on_frame` 回调跑在 IO 线程，回调里**只能入队**，不能碰 core。
+**但反方向不成立**：`on_frame` / `on_stream` 回调跑在 IO 线程，回调里**只能入队**，不能碰 core。
+`on_close` 正常也在 IO 线程，但 **`TcpServer::stop()` 会在调用 `stop()` 的线程（主线程）里回调 `on_close`**——
+app 的回调必须线程安全，且停机期队列满时允许丢弃控制事件（否则与主线程等待 `stop()` 形成死锁）。
+
+**版本单一写入点**：`ServiceServer` 与 `EventPublisher` 各有一张服务版本表；**只有 core 的 `configure_service(service, version)` 可以同时写两张表**，其余模块不得分别注册同一服务。
 
 ---
 
@@ -178,6 +183,9 @@ UDP 30490 收到 SD 报文（NOTIFICATION, 0xFFFF:0x8100）
 | **SD** | **只走 UDP，端口 30490**；Message ID `0xFFFF:0x8100`；类型 NOTIFICATION |
 | 事件报文 | Client ID 必须 `0x0000`；Session ID `0x0000` |
 | 方法报文 | Client ID / Session ID 由客户端分配，服务端原样回显 |
+| **PeerId 编码** | TCP：`make_peer_id(TransportKind::Tcp, ConnectionId)`；UDP：`make_peer_id(TransportKind::Udp, endpoint_key)`。**裸 `ConnectionId` 不得当 `PeerId`**（`is_valid_peer_id` 会拒绝） |
+| **ID 范围** | service `0x0001..0xFFFE`；instance 本地 `0x0001..0xFFFE`（`0xFFFF` 通配仅 FindService）；method `0x0001..0x7FFF`；event `0x8000..0xFFFE`；eventgroup `0x0001..0xFFFE`（常量见 `someip/message.h`） |
+| 事件订阅（M3.2.7） | 无 SD 时用**静态订阅**（`Config::static_subscriptions`）：每个 Peer 连接即订阅配置的 key；SD 动态订阅在 M3.2.9，两条路径并存（SD 是规范可选的） |
 
 > **TCP 分帧的现实问题**：M3.1 的 `TcpServer` 当前用 `[4B 长度][payload]`。
 > M3.2.7 会加 `Options::framing = Raw` 让上层用 `Framer` 按 SOME/IP 的 `Length` 分帧。
@@ -198,6 +206,9 @@ UDP 30490 收到 SD 报文（NOTIFICATION, 0xFFFF:0x8100）
 | 7 | **订阅键 = {service, instance, eventgroup}** | eventgroup 属于服务实例，只按 group 做键会跨服务串台且测试难发现 | 12-18 |
 | 8 | **不为一行 map 建类** | `StreamDemux` 教训：建类前先问"它有独立的不变量需要守护吗"。per-Peer Framer 的 map 是 core 的成员，不单独成类 | 12-18 |
 | 9 | **配置表先用 C++ 静态表，M4 再做 JSON** | M3.2.7 的目标是打通链路；同时引入配置解析和协议实现会让调试分不清是哪边的错 | 12-18 |
+| 10 | **M3.2.7 用静态订阅模式** | SOME/IP 的 SD 是规范可选的；无 SD 部署时订阅关系静态配置。先用静态订阅打通数据面，M3.2.9 再接 SD 动态订阅，两条路径并存 | 12-20 |
+| 11 | **设计文档入仓 `gateway/docs/`** | 文档在仓库外 → `git diff` 看不到、clone 会丢、契约漂移只能靠人记。入仓后 `check.sh` 可机械检查"docs 被 git 跟踪" | 12-20 |
+| 12 | **ID 范围/保留值与订阅校验在 someip 层做** | 0x0000/0xFFFF 等保留值、实例不匹配、组不存在都是"永不投递/不可解释"的状态；在 `ServiceServer`/`EventPublisher` 拒绝，避免 M3.2.9 的 SD 层重复判断 | 12-20 |
 
 ---
 

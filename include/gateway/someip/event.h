@@ -65,8 +65,10 @@ bool operator!=(const SubscriptionKey &lhs, const SubscriptionKey &rhs) noexcept
 class EventPublisher {
 public:
     struct Options {
-        /// 本端实例 ID。bind_service 时写入服务绑定，并随每个事件绑定携带。
-        /// 禁止 0xFFFF（那是 FindService 的通配语义，不属于发布端）。
+        /// 本端实例 ID。**本网关的所有服务共用这一个实例**（M3.2.6c 的约束；
+        /// 若将来需要 per-service instance，要把 instance 移到 bind_service 参数）。
+        /// 必须在 kMinInstanceId..kMaxInstanceId（0x0001..0xFFFE）；
+        /// 禁止 0x0000（保留）和 0xFFFF（FindService 通配，不属于发布端）。
         std::uint16_t local_instance = 1;
     };
 
@@ -78,9 +80,13 @@ public:
     // 绑定一个服务的接口版本。
     //
     // 返回 false（且不修改状态）：
-    //   - service == 0xFFFF（保留服务）
+    //   - service 不在 kMinServiceId..kMaxServiceId（0x0000 保留；0xFFFF 保留给 SD）
     //   - 该 Service ID 已绑定（**无论版本是否相同**）
-    //   - options.local_instance == 0xFFFF 或 0x0000
+    //   - options.local_instance 不在 kMinInstanceId..kMaxInstanceId
+    //     （0x0000 保留；0xFFFF 是 FindService 的通配语义，不属于发布端）
+    //
+    // version 必须来自 ServiceServer::service_version(service)；
+    // core 应通过单一 configure_service(service, version) 同时注册两边。
     bool bind_service(std::uint16_t service, std::uint8_t interface_version);
 
     std::optional<std::uint8_t> service_version(std::uint16_t service) const noexcept;
@@ -92,7 +98,12 @@ public:
     //
     // 返回 false（且不修改状态）：
     //   - 该事件的 service 未 bind_service
-    //   - 该事件已绑过（改绑不允许，先 unbind_event）
+    //   - event.member 不在 kMinEventId..kMaxEventId（0x8000..0xFFFE）
+    //   - eventgroup 不在 kMinEventgroupId..kMaxEventgroupId（0x0001..0xFFFE；
+    //     0x0000 保留，0xFFFF = All Eventgroups 不是具体组）
+    //   - 该事件已绑到**别的** eventgroup（改绑不允许，先 unbind_event）
+    //
+    // 幂等：同一 (event, eventgroup) 重复绑定返回 true，不改变绑定（A25）。
     //
     // 成功时记录 (instance, eventgroup)，instance 取服务绑定的值。
     bool bind_event(MessageId event, std::uint16_t eventgroup);
@@ -111,8 +122,13 @@ public:
     //
     // 返回 false（且不修改状态）：
     //   - peer 不是合法 PeerId（未编码传输类型 / 等于 kInvalidPeerId）
-    //   - key.instance == 0xFFFF（通配只属于 FindService，订阅必须具体）
     //   - key.service 未 bind_service（不能订阅未发布的服务）
+    //   - key.instance != 该服务绑定的实例（0xFFFF 通配只属于 FindService；
+    //     0x0000 保留。订阅必须指向**本地具体实例**，否则是永不投递的死订阅）
+    //   - key.eventgroup 不在 kMinEventgroupId..kMaxEventgroupId
+    //     （0x0000 保留；0xFFFF = All Eventgroups 不是具体组）
+    //   - 没有任何事件绑定在 (key.service, key.instance, key.eventgroup) 上
+    //     （组不存在 → 同样是死订阅）
     //
     // 幂等：同一 (peer, key) 重复订阅返回 true，订阅总数不变。
     bool subscribe(base::PeerId peer, const SubscriptionKey &key);

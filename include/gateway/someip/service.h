@@ -24,7 +24,7 @@
 //
 // 本文件不涉及 socket / 线程。单线程调用。
 //
-// M3.2.2 已验收（104 checks）；M3.2.6a 返工为服务级版本。
+// M3.2.2 原 104 checks；M3.2.6a 返工为服务级版本后 172 checks。
 
 #pragma once
 
@@ -39,8 +39,8 @@
 
 namespace gateway::someip {
 
-/// 保留服务 ID。SD / Magic Cookie 占用，不属于业务服务表。
-inline constexpr std::uint16_t kReservedServiceId = 0xFFFF;
+// 保留/范围常量统一在 message.h：kReservedServiceId(0xFFFF)、
+// kMinServiceId/kMaxServiceId、kMinMethodId/kMaxMethodId。
 
 // ---------------------------------------------------------------------------
 //  方法处理结果
@@ -73,7 +73,7 @@ public:
     // 登记一个服务的接口版本。
     //
     // 返回 false 的情况（且不修改任何状态）：
-    //   - service == kReservedServiceId（保留服务不可注册）
+    //   - service 不在 kMinServiceId..kMaxServiceId（0x0000 保留；0xFFFF 保留给 SD）
     //   - 该 Service ID 已存在（**无论版本是否相同**）
     //
     // 为什么不允许改版本：改版本意味着接口格式变了，已建立的关系全部失效。
@@ -92,7 +92,9 @@ public:
     //
     // 返回 false 的情况（且不修改任何状态）：
     //   - service 未 register_service
-    //   - service == kReservedServiceId
+    //   - service 不在 kMinServiceId..kMaxServiceId
+    //   - member 不在 kMinMethodId..kMaxMethodId（0x0001..0x7FFF；
+    //     0x0000 保留，0x8000 以上是 Event ID 空间）
     //   - MessageId（service + member）已存在
     //   - handler 为空
     bool register_method(std::uint16_t service, std::uint16_t member,
