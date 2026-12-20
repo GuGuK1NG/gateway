@@ -81,7 +81,7 @@
 
 | 方向 | 队列 | 元素 |
 |---|---|---|
-| TCP IO → core | MPMC | `PeerEvent{PeerId, kind: Data/Closed, bytes}` |
+| TCP IO → core | MPMC | `PeerEvent{PeerId, kind: Connected/Data/Closed, bytes}` |
 | CAN 采集 → core | SPSC（已有） | `CanFrame` |
 | UDP → core | MPMC | `PeerEvent` |
 | core → 传输 | 出站队列 / 直接调用 | `Outbound{PeerId, bytes}` |

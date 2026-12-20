@@ -56,6 +56,9 @@ struct MethodResult {
 // 契约：
 //   - 参数是请求的 payload，可能是空的
 //   - 返回 MethodResult：code == Ok 表示成功；其他表示**业务**失败
+//     -> 正常响应仍是 RESPONSE（不是 ERROR），return_code 填 code
+//     -> 例：M3.2.7 的 LatestMethod 在事件尚未发布过时返回 ReturnCode::NotReady，
+//        由调用方收到 RESPONSE + NotReady（本项目约定：业务未就绪用 RESPONSE 承载）
 //   - 允许抛异常：handle() 会捕获并转成 ERROR + NotOk，
 //     异常绝不会穿出 handle()
 using MethodHandler = std::function<MethodResult(const std::vector<std::uint8_t>&)>;
