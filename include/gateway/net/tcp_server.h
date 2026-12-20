@@ -4,6 +4,8 @@
 //
 //  ┌───────────────────────────────────────────────────────────────────┐
 //  M3.1 已完成验收（89 checks）：粘包/半包/背压/超长帧/慢客户端。
+//  M3.2.7 新增：Options::framing = Raw（不做长度前缀，交给上层 Framer）、
+//               on_stream 回调、跨线程 close(ConnectionId)。
 //  │  实现放 src/net/tcp_server.cpp。                                   │
 //  └───────────────────────────────────────────────────────────────────┘
 //
@@ -17,6 +19,29 @@
 //   为什么用长度前缀而不是分隔符：
 //     二进制协议里任何字节都可能出现，分隔符不可靠。
 //     SOME/IP 的报文头也自带 Length 字段，思路一致。
+//
+// 【M3.2.7：Raw 帧模式（承载 SOME/IP over TCP）】
+//
+//   Options::framing = Raw 时：
+//     * 不做长度前缀、不做粘包/半包拼接：每读到一块字节直接回调 on_stream
+//       （回调次数不保证——TCP 可能把多次写合并成一次 read；上层用 Framer 拼）
+//     * rbuf 不累积（不把 Raw 数据 append 进 rbuf，避免内存无上限增长）
+//     * 不使用 on_frame；start() 前必须设置 on_stream、on_connect、on_close，
+//       否则 start() 返回 false（缺 on_close 会让上层永远收不到断开事件）
+//     * max_frame_size 不生效（报文上限由上层 Framer::Options::max_message_size 负责）
+//     * send() 原样发送字节（不加 4 字节前缀）；len==0 是 no-op、返回 true
+//     * on_stream 返回 false → 服务端关闭该连接（用于上层队列满，不能静默丢字节）
+//     * on_stream 必须在释放内部锁之后调用；close_conn 也必须在锁外
+//     * 默认 Framing::LengthPrefix 行为与 M3.1 完全一致
+
+// 【M3.2.7：跨线程 close()】
+//
+//   close(ConnectionId) 是"请求关闭"：从任意线程调用，把 id 放进待关列表；
+//   IO 线程在下一轮 epoll 返回后（包括超时）在锁外执行 close_conn。
+//   延迟 ≤ 一个 epoll 超时周期（当前 100ms）；未知 id / 已关闭 id 是 no-op；重复调用安全。
+//   与 close 并发的 send 可能失败或丢数据，由后续 on_close 收敛。
+//   on_connect 在 IO 线程回调；on_close 运行期在 IO 线程回调，
+//   但 stop() 会在调用 stop() 的线程（通常是主线程）里逐个回调 on_close——上层回调必须线程安全。
 //
 // 【并发模型】单 IO 线程（先做对，再加线程）
 //
@@ -78,11 +103,22 @@ namespace gateway::net
     public:
         struct Options
         {
+            /// 帧模式（M3.2.7）：
+            ///   LengthPrefix（默认）：[4 字节大端长度][payload]
+            ///   Raw：整条连接按字节流原样交给 on_stream，由上层（Framer）分帧
+            enum class Framing : std::uint8_t
+            {
+                LengthPrefix = 0,
+                Raw = 1,
+            };
+
+            Framing framing = Framing::LengthPrefix;
+
             std::string bind_addr = "0.0.0.0";
             std::uint16_t port = 0;                 // 0 = 让内核分配（测试用）
             int backlog = 128;
             std::size_t max_connections = 256;
-            std::size_t max_frame_size = 1U << 20;  // 1 MiB（读侧上限）
+            std::size_t max_frame_size = 1U << 20;  // 1 MiB（仅 LengthPrefix 模式生效）
 
             /// 写缓冲上限（字节）。**慢客户端保护**：
             /// 对端不读数据时，内核发送缓冲会满，剩下的积压在 wbuf 里无限增长，
@@ -94,10 +130,10 @@ namespace gateway::net
         {
             std::uint64_t accepted = 0;      // 累计接受的连接数
             std::uint64_t closed = 0;        // 累计关闭的连接数
-            std::uint64_t bytes_in = 0;      // 收到的总字节数（含长度前缀）
-            std::uint64_t bytes_out = 0;     // 发出的总字节数（含长度前缀）
-            std::uint64_t frames_in = 0;     // 成功解析出的完整帧数
-            std::uint64_t frames_out = 0;    // 成功入队的帧数（不代表已发出）
+            std::uint64_t bytes_in = 0;      // 收到的总字节数（LengthPrefix 含长度前缀；Raw 即原始字节）
+            std::uint64_t bytes_out = 0;     // 发出的总字节数（LengthPrefix 含长度前缀；Raw 即原始字节）
+            std::uint64_t frames_in = 0;     // LengthPrefix：解析出的完整帧数；Raw：on_stream 回调次数
+            std::uint64_t frames_out = 0;    // LengthPrefix：成功入队的帧数；Raw：成功 send 的非空次数
             std::uint64_t write_overflow = 0; // 因写缓冲超限被断开/丢弃的次数
             std::size_t connections = 0;     // 当前活跃连接数
         };
@@ -106,6 +142,13 @@ namespace gateway::net
         /// data 只在回调期间有效，需要保留请自己拷贝。
         using FrameHandler =
             std::function<void(ConnectionId id, const std::uint8_t *data, std::size_t len)>;
+
+        /// Raw 模式下的字节流回调。每读到一块字节调用一次；**不保证调用次数**
+        /// （TCP 会把多次写合并成一次 read）。data 只在回调期间有效。
+        /// 返回 true 继续；返回 false → 服务端关闭该连接（供上层队列满时使用）。
+        /// 实现约束：必须在释放内部锁之后调用。
+        using StreamHandler =
+            std::function<bool(ConnectionId id, const std::uint8_t *data, std::size_t len)>;
 
         /// 新连接建立 / 连接关闭
         using ConnectionHandler = std::function<void(ConnectionId id)>;
@@ -119,11 +162,18 @@ namespace gateway::net
         TcpServer &operator=(TcpServer &&) = delete;
 
         /// 注册回调。必须在 start() 之前调用。
+        /// on_frame 仅 LengthPrefix 模式使用；Raw 模式使用 on_stream（on_frame 被忽略）。
         void on_frame(FrameHandler handler);
         void on_connect(ConnectionHandler handler);
         void on_close(ConnectionHandler handler);
 
+        /// Raw 模式字节流回调。必须在 start() 之前调用。
+        void on_stream(StreamHandler handler);
+
         /// 启动监听并起 IO 线程。
+        /// Raw 模式要求 on_stream、on_connect、on_close 都已设置，否则返回 false。
+        /// 失败不会消耗"只能启动一次"的机会（可补齐回调/换端口后重试）；
+        /// 成功启动后再调用 start() 返回 false（stop() 后也不能重启）。
         bool start();
         void stop();
         bool running() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -131,9 +181,18 @@ namespace gateway::net
         /// start() 之后返回实际监听端口（Options.port == 0 时由内核分配）。
         std::uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
 
-        /// 发一帧给指定连接。自动加长度前缀。
+        /// 发数据给指定连接。
+        ///   LengthPrefix：自动加 4 字节大端长度前缀（M3.1 行为）
+        ///   Raw：原样发送字节；len == 0 为 no-op 并返回 true
         /// 线程安全：可从任意线程调用（内部加锁）。
+        /// 返回 true 只代表已入队/已发出，不代表对端已读到。
         bool send(ConnectionId id, const void *data, std::size_t len);
+
+        /// 请求关闭指定连接（线程安全；可从任意线程调用）。
+        /// 实际关闭由 IO 线程在下一个 epoll 周期内执行（最迟约一个 epoll 超时，当前 100ms）。
+        /// 未知 id / 已关闭 id 是 no-op；重复调用安全；on_close 恰好回调一次。
+        /// 与 close 并发的 send 可能失败或丢数据，由后续 on_close 收敛。
+        void close(ConnectionId id);
 
         Stats stats() const;
 
@@ -158,6 +217,7 @@ namespace gateway::net
 
         Options options_;
         FrameHandler on_frame_;
+        StreamHandler on_stream_;
         ConnectionHandler on_connect_;
         ConnectionHandler on_close_;
 

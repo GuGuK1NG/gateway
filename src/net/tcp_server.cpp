@@ -3,15 +3,18 @@
 //  TcpServer 实现
 //
 //  ┌───────────────────────────────────────────────────────────────────┐
-//  │  已完成：start / accept / handle_read / close_conn / stop / stats  │
-//  │  待你实现：parse_frames / send / handle_write                      │
-//  │  指引：M3.1_第45步指引.md                                          │
+//  │  M3.1 已完成：start / accept / handle_read / parse_frames / send /  │
+//  │              handle_write / close_conn / stop / stats（89 checks）   │
+//  │  M3.2.7 待补：Raw 帧模式（on_stream + rbuf 不累积 + send 原样发）、  │
+//  │              跨线程 close()（pending_close + IO 线程回收）            │
+//  │  指引：docs/M3.2.7_core与TCP整合讨论.md §2.1 / docs/M3.1_第45步指引.md │
 //  └───────────────────────────────────────────────────────────────────┘
 //
-//  锁的约定（已定好，照这个走）：
+//  锁的约定：
 //    Impl::mu 保护 by_fd、id_to_fd、以及每个 Conn 的 rbuf / wbuf。
-//    **绝不在持锁期间调用用户回调**（on_frame / on_connect / on_close）——
+//    **绝不在持锁期间调用用户回调**（on_frame / on_stream / on_connect / on_close）——
 //    否则回调里再调 send() 会自锁死。
+//    Raw 模式下 on_stream 必须在锁外调用，返回 false 后的 close_conn 也必须在锁外。
 //
 //  对应的验收：test_tcp_server {sticky,partial,echo,stats,large,oversized}
 
@@ -72,6 +75,8 @@ namespace gateway::net
         // 写失败（EPIPE / ECONNRESET 等）的连接，锁外统一关闭。
         // 不能在持锁时直接调 close_conn —— 它要拿同一把 mu，std::mutex 不可重入。
         std::vector<int> dead_fds;
+        // 跨线程 close() 的连接，锁外统一关闭。
+        std::vector<ConnectionId> pending_close;
 
         //处理慢客户端
         std::uint64_t write_overflow = 0;
@@ -157,8 +162,34 @@ namespace gateway::net
         on_close_ = std::move(handler);
     }
 
+    void TcpServer::on_stream(StreamHandler handler)
+    {
+        // M3.2.7：Raw 模式字节流回调（实现由你补；见 docs/M3.2.7_core与TCP整合讨论.md §2.1）
+        on_stream_ = std::move(handler);
+    }
+
+    void TcpServer::close(ConnectionId id)
+    {
+        // 请求关闭：把 id 放进 pending_close，由 IO 线程在下一轮 epoll 返回后
+        // （包括超时 n==0）锁外统一 close_conn。未知 id 直接 no-op。
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (impl_->id_to_fd.find(id) == impl_->id_to_fd.end())
+        {
+            return;
+        }
+        impl_->pending_close.push_back(id);
+    }
+
     bool TcpServer::start()
     {
+        // M3.2.7：Raw 模式要求 on_stream / on_connect / on_close 都已设置。
+        // 检查放在 started_ 之前：失败不消耗"只能启动一次"的机会（补齐后可以重试）。
+        if (options_.framing == Options::Framing::Raw &&
+            (!on_stream_ || !on_connect_ || !on_close_))
+        {
+            return false;
+        }
+
         // 只允许启动一次。started_ 永不复位（stop 会复位 running_，但不能复位它）
         if (started_.exchange(true))
         {
@@ -303,6 +334,15 @@ namespace gateway::net
                     close_conn(dead_id);
                 }
             }
+            std::vector<ConnectionId> pending;
+            {
+                std::lock_guard<std::mutex> lock(impl_->mu);
+                pending.swap(impl_->pending_close);
+            }
+            for(const ConnectionId& pending_id : pending){
+                close_conn(pending_id);
+            }
+
         }
     }
 
@@ -365,6 +405,69 @@ namespace gateway::net
     {
         char buf[kReadChunk];
 
+        // ---- Raw 模式：字节流原样交给 on_stream，不碰 rbuf、不调 parse_frames ----
+        if (options_.framing == Options::Framing::Raw)
+        {
+            for (;;)
+            {
+                const ssize_t n = ::read(fd, buf, sizeof(buf));
+
+                if (n > 0)
+                {
+                    ConnectionId id = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(impl_->mu);
+                        const auto it = impl_->by_fd.find(fd);
+                        if (it == impl_->by_fd.end())
+                        {
+                            return; // 已被关闭
+                        }
+                        id = it->second->id;
+                        impl_->bytes_in += static_cast<std::uint64_t>(n);
+                        ++(impl_->frames_in);
+                    }
+
+                    // 回调必须在锁外；返回 false → 关闭该连接
+                    if (on_stream_ &&
+                        !on_stream_(id, reinterpret_cast<const std::uint8_t *>(buf),
+                                    static_cast<std::size_t>(n)))
+                    {
+                        close_conn(id);
+                        return;
+                    }
+                    continue; // 可能还有数据
+                }
+
+                if (n == 0)
+                {
+                    // 对端关闭
+                    const ConnectionId id = find_id(fd);
+                    if (id != 0)
+                    {
+                        close_conn(id);
+                    }
+                    return;
+                }
+
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    return; // 读干净了
+                }
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+
+                const ConnectionId id = find_id(fd);
+                if (id != 0)
+                {
+                    close_conn(id);
+                }
+                return;
+            }
+        }
+
+        // ---- LengthPrefix 模式（M3.1 行为不变）----
         for (;;)
         {
             const ssize_t n = ::read(fd, buf, sizeof(buf));
@@ -418,16 +521,13 @@ namespace gateway::net
     }
 
     // =========================================================================
-    //  TODO(你) 第 4a 步：从 rbuf 切出完整帧
+    //  从 rbuf 切出完整帧（LengthPrefix 模式）
     // =========================================================================
     //
     //  输入：id。数据已经在 Conn::rbuf 里。
     //  输出：无返回值；副作用是调 on_frame()、可能 close_conn()、累加 frames_in。
-    //
-    //  要回答（见指引 Q1 / Q2）：
-    //    * 循环有几种"数据还不够"的退出情况？
-    //    * 长度前缀超过 max_frame_size 时为什么必须断开？
-    //    * 回调里可能关掉连接，你不能跨回调持有 Conn*。
+    //  长度前缀超过 max_frame_size 时必须断开（否则无法重新同步，且防内存攻击）。
+    //  回调里可能关掉连接，不能跨回调持有 Conn*。
     //
     void TcpServer::parse_frames(ConnectionId id)
     {
@@ -493,14 +593,12 @@ namespace gateway::net
         }
     }
     // =========================================================================
-    //  TODO(你) 第 4b–4c 步：发送
+    //  发送
     // =========================================================================
     //
-    //  契约：false = 连接不存在/已关闭；true = 已入队（不代表已发出）
-    //  要回答（见指引 Q3 / Q4 / Q5）：
-    //    * write 返回 EAGAIN 时数据放哪？谁负责发剩下的？
-    //    * EPOLLOUT 什么时候挂、什么时候摘？
-    //    * 写失败想关连接，但 close_conn 要拿同一把锁 —— 怎么办？
+    //  契约：false = 连接不存在/已关闭，或写缓冲超限；true = 已入队（不代表已发出）
+    //  LengthPrefix：自动加 4 字节长度前缀；Raw：原样发送
+    //  send() 内部在锁内 flush，并在锁外处理 dead_fds（见 io_loop）
     //
     bool TcpServer::send(ConnectionId id, const void *data, std::size_t len)
     {
@@ -524,16 +622,28 @@ namespace gateway::net
         }
         Impl::Conn &conn = *fit->second;
 
-        // 拼 [4 字节大端长度][payload]，和客户端的 send_frame 对称
-        const std::uint32_t be = htonl(static_cast<std::uint32_t>(len));
-        const auto *prefix = reinterpret_cast<const std::uint8_t *>(&be);
-        conn.wbuf.insert(conn.wbuf.end(), prefix, prefix + 4);
-
-        if (len > 0)
+        if (options_.framing == Options::Framing::Raw)
         {
+            // Raw：原样发送，不加 4 字节长度前缀；len==0 为 no-op
+            if (len == 0)
+            {
+                return true;
+            }
             const auto *bytes = static_cast<const std::uint8_t *>(data);
             conn.wbuf.insert(conn.wbuf.end(), bytes, bytes + len);
-            
+        }
+        else
+        {
+            // LengthPrefix：拼 [4 字节大端长度][payload]，和客户端的 send_frame 对称
+            const std::uint32_t be = htonl(static_cast<std::uint32_t>(len));
+            const auto *prefix = reinterpret_cast<const std::uint8_t *>(&be);
+            conn.wbuf.insert(conn.wbuf.end(), prefix, prefix + 4);
+
+            if (len > 0)
+            {
+                const auto *bytes = static_cast<const std::uint8_t *>(data);
+                conn.wbuf.insert(conn.wbuf.end(), bytes, bytes + len);
+            }
         }
 
         // 立刻尝试发出去。持锁是为了防止两个线程同时往同一个 socket 写 ——
@@ -630,6 +740,7 @@ namespace gateway::net
             {
                 ids.push_back(item.first);
             }
+            impl_->pending_close.clear();
         }
         for (const ConnectionId id : ids)
         {

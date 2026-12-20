@@ -20,6 +20,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -117,6 +119,11 @@ public:
         return n == 0;
     }
 
+    /// 读原始字节（Raw 模式测试用，不剥长度前缀）
+    bool recv_raw(void *dst, std::size_t len, int timeout_ms = 2000) {
+        return read_exact(dst, len, timeout_ms);
+    }
+
 private:
     bool read_exact(void *dst, std::size_t len, int timeout_ms) {
         auto *p = static_cast<std::uint8_t *>(dst);
@@ -179,6 +186,80 @@ TcpServer make_server(std::size_t max_frame = 1U << 20) {
     options.port = 0; // 内核分配
     options.max_frame_size = max_frame;
     return TcpServer(options);
+}
+
+TcpServer make_raw_server(std::size_t max_frame = 1U << 20) {
+    TcpServer::Options options;
+    options.bind_addr = "127.0.0.1";
+    options.port = 0;
+    options.framing = TcpServer::Options::Framing::Raw;
+    options.max_frame_size = max_frame;
+    return TcpServer(options);
+}
+
+// ---------------------------------------------------------------------------
+//  Raw 模式收集器：记录每块字节 / 回调次数 / 连接事件
+// ---------------------------------------------------------------------------
+struct RawCollector {
+    std::atomic<int> connects{0};
+    std::atomic<int> closes{0};
+    std::atomic<int> chunks{0};
+    std::atomic<std::size_t> bytes{0};
+    std::atomic<ConnectionId> id{0};
+    std::atomic<bool> accept{true};
+    std::atomic<std::size_t> close_thread_hash{0};
+    std::atomic<bool> has_close_thread{false};
+
+    std::mutex mu;
+    std::vector<std::vector<std::uint8_t>> parts;
+
+    bool on_stream(ConnectionId cid, const std::uint8_t *data, std::size_t len) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            parts.emplace_back(data, data + len);
+        }
+        id.store(cid, std::memory_order_relaxed);
+        chunks.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(len, std::memory_order_relaxed);
+        return accept.load(std::memory_order_relaxed);
+    }
+
+    std::vector<std::uint8_t> cat() {
+        std::lock_guard<std::mutex> lock(mu);
+        std::vector<std::uint8_t> all;
+        for (const auto &p : parts) {
+            all.insert(all.end(), p.begin(), p.end());
+        }
+        return all;
+    }
+};
+
+bool wait_bytes(const std::atomic<std::size_t> &counter, std::size_t target,
+                int timeout_ms = 2000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (counter.load(std::memory_order_acquire) < target) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void wire_raw(TcpServer &server, RawCollector &col) {
+    server.on_connect([&col](ConnectionId id) {
+        col.id.store(id, std::memory_order_relaxed);
+        col.connects.fetch_add(1, std::memory_order_relaxed);
+    });
+    server.on_close([&col](ConnectionId) {
+        col.close_thread_hash.store(std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                                    std::memory_order_relaxed);
+        col.has_close_thread.store(true, std::memory_order_release);
+        col.closes.fetch_add(1, std::memory_order_relaxed);
+    });
+    server.on_stream([&col](ConnectionId id, const std::uint8_t *d, std::size_t n) {
+        return col.on_stream(id, d, n);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -616,6 +697,438 @@ void test_slow_client_overflow() {
     check::end("slow_client_overflow");
 }
 
+// ===========================================================================
+//  M3.2.7：Raw 帧模式 + 跨线程 close()（A1–A10）
+// ===========================================================================
+
+// A2/A3/A8：Raw 下字节原样、按序到达；不剥前缀、不拼帧；max_frame_size 不生效
+void test_raw_stream() {
+    if (!check::selected("raw_stream")) {
+        return;
+    }
+    check::begin("raw_stream");
+
+    auto server = make_raw_server(8); // 故意小于数据：Raw 下应忽略 max_frame_size
+    RawCollector col;
+    wire_raw(server, col);
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+
+    // 前 4 字节看起来像长度前缀（5），但 Raw 模式必须原样交给上层
+    const std::vector<std::uint8_t> data = {0x00, 0x00, 0x00, 0x05, 'h', 'e',
+                                            'l',  'l',  'o',  0xDE, 0xAD, 0xBE, 0xEF};
+    CHECK_TRUE(client.send_raw(data.data(), data.size()));
+    CHECK_TRUE(wait_bytes(col.bytes, data.size()));
+
+    // 再发一段：验证顺序、无丢无重（不承诺 on_stream 回调次数）
+    const std::vector<std::uint8_t> data2 = {'A', 'B', 'C'};
+    CHECK_TRUE(client.send_raw(data2.data(), data2.size()));
+    CHECK_TRUE(wait_bytes(col.bytes, data.size() + data2.size()));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::vector<std::uint8_t> expect = data;
+    expect.insert(expect.end(), data2.begin(), data2.end());
+    const auto got = col.cat();
+    CHECK_EQ(got.size(), expect.size());
+    CHECK_TRUE(got == expect);
+
+    const auto st = server.stats();
+    CHECK_EQ(st.bytes_in, static_cast<std::uint64_t>(expect.size()));
+    CHECK_EQ(st.frames_in, static_cast<std::uint64_t>(col.chunks.load()));
+    CHECK_EQ(st.connections, std::size_t{1});
+
+    client.close();
+    CHECK_TRUE(wait_for(col.closes, 1));
+    server.stop();
+    check::end("raw_stream");
+}
+
+// A4/A9：Raw 下 send 原样发（不加前缀）；len==0 no-op；frames_out/bytes_out 语义
+void test_raw_send() {
+    if (!check::selected("raw_send")) {
+        return;
+    }
+    check::begin("raw_send");
+
+    auto server = make_raw_server();
+    RawCollector col;
+    wire_raw(server, col);
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+    const ConnectionId id = col.id.load();
+    CHECK_TRUE(id != 0);
+
+    // 故意带一个像 4 字节长度前缀的开头：客户端必须原样收到
+    const std::vector<std::uint8_t> msg = {0x00, 0x00, 0x00, 0x07, 'a', 'b', 'c'};
+    CHECK_TRUE(server.send(id, msg.data(), msg.size()));
+    std::vector<std::uint8_t> got(msg.size(), 0);
+    CHECK_TRUE(client.recv_raw(got.data(), got.size()));
+    CHECK_TRUE(got == msg);
+
+    const auto st1 = server.stats();
+    CHECK_EQ(st1.bytes_out, static_cast<std::uint64_t>(msg.size()));
+    CHECK_EQ(st1.frames_out, std::uint64_t{1});
+
+    // len == 0：no-op、返回 true、不改 bytes_out/frames_out
+    CHECK_TRUE(server.send(id, nullptr, 0));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto st2 = server.stats();
+    CHECK_EQ(st2.bytes_out, st1.bytes_out);
+    CHECK_EQ(st2.frames_out, st1.frames_out);
+
+    // 连接仍然可用
+    const char ok[] = {'O', 'K'};
+    CHECK_TRUE(server.send(id, ok, 2));
+    char buf[2] = {0, 0};
+    CHECK_TRUE(client.recv_raw(buf, 2));
+    CHECK_TRUE(buf[0] == 'O' && buf[1] == 'K');
+
+    // 未知连接
+    CHECK_FALSE(server.send(999999, ok, 2));
+
+    client.close();
+    CHECK_TRUE(wait_for(col.closes, 1));
+    server.stop();
+    check::end("raw_send");
+}
+
+// A5：on_stream 返回 false → 关闭连接、on_close 恰好一次
+void test_raw_reject() {
+    if (!check::selected("raw_reject")) {
+        return;
+    }
+    check::begin("raw_reject");
+
+    auto server = make_raw_server();
+    RawCollector col;
+    col.accept.store(false);
+    wire_raw(server, col);
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+
+    const char x = 'x';
+    CHECK_TRUE(client.send_raw(&x, 1));
+    CHECK_TRUE(wait_for(col.closes, 1, 1000));
+    CHECK_TRUE(client.peer_closed());
+    CHECK_EQ(col.closes.load(), 1);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_EQ(col.closes.load(), 1); // 不重复回调
+    CHECK_EQ(server.stats().closed, std::uint64_t{1});
+    CHECK_EQ(server.stats().connections, std::size_t{0});
+
+    server.stop();
+    check::end("raw_reject");
+}
+
+// A7：Raw 模式必须设置 on_stream + on_connect + on_close；LengthPrefix 不要求
+void test_raw_handlers() {
+    if (!check::selected("raw_handlers")) {
+        return;
+    }
+    check::begin("raw_handlers");
+
+    // 默认 framing 必须是 LengthPrefix（C2：M3.1 行为不变）
+    {
+        TcpServer::Options def;
+        CHECK_TRUE(def.framing == TcpServer::Options::Framing::LengthPrefix);
+    }
+
+    const auto try_start = [](bool stream, bool connect, bool close, bool frame) {
+        auto server = make_raw_server();
+        if (frame) {
+            server.on_frame([](ConnectionId, const std::uint8_t *, std::size_t) {});
+        }
+        if (stream) {
+            server.on_stream([](ConnectionId, const std::uint8_t *, std::size_t) { return true; });
+        }
+        if (connect) {
+            server.on_connect([](ConnectionId) {});
+        }
+        if (close) {
+            server.on_close([](ConnectionId) {});
+        }
+        const bool ok = server.start();
+        if (ok) {
+            server.stop();
+        }
+        return ok;
+    };
+
+    CHECK_TRUE(try_start(true, true, true, false));
+    CHECK_FALSE(try_start(false, true, true, false)); // 缺 on_stream
+    CHECK_FALSE(try_start(true, false, true, false)); // 缺 on_connect
+    CHECK_FALSE(try_start(true, true, false, false)); // 缺 on_close
+    CHECK_FALSE(try_start(false, true, true, true));  // 只设 on_frame 不够
+
+    // 失败不消耗"只能启动一次"：补齐回调后允许重试成功
+    {
+        auto server = make_raw_server();
+        server.on_stream([](ConnectionId, const std::uint8_t *, std::size_t) { return true; });
+        CHECK_FALSE(server.start());
+        server.on_connect([](ConnectionId) {});
+        server.on_close([](ConnectionId) {});
+        CHECK_TRUE(server.start());
+        server.stop();
+    }
+
+    // LengthPrefix 模式保持 M3.1 行为：不要求任何 handler
+    {
+        TcpServer::Options options;
+        options.bind_addr = "127.0.0.1";
+        options.port = 0;
+        TcpServer server(options);
+        CHECK_TRUE(server.start());
+        server.stop();
+    }
+
+    check::end("raw_handlers");
+}
+
+// A6：跨线程 close：≤1s 内关闭（实际 ≤ 一个 epoll 超时）、回调一次、重复/未知 id 安全
+void test_close_thread() {
+    if (!check::selected("close_thread")) {
+        return;
+    }
+    check::begin("close_thread");
+
+    auto server = make_raw_server();
+    RawCollector col;
+    wire_raw(server, col);
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+    const ConnectionId id = col.id.load();
+    CHECK_TRUE(id != 0);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    server.close(id);
+    CHECK_TRUE(wait_for(col.closes, 1, 1000));
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    CHECK_TRUE(elapsed_ms < 1000);
+    CHECK_TRUE(client.peer_closed());
+    CHECK_EQ(col.closes.load(), 1);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_EQ(server.stats().closed, std::uint64_t{1});
+    CHECK_EQ(server.stats().connections, std::size_t{0});
+
+    // 重复 close：安全，不重复回调；未知 id：no-op
+    server.close(id);
+    server.close(999999);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_EQ(col.closes.load(), 1);
+
+    // 服务端仍可接受新连接；用旧 id 调 close 不能误杀新连接
+    TestClient c2;
+    CHECK_TRUE(c2.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 2));
+    CHECK_EQ(server.stats().connections, std::size_t{1});
+    server.close(id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(server.stats().connections, std::size_t{1});
+    const char z = 'Z';
+    CHECK_TRUE(server.send(col.id.load(), &z, 1));
+    char got = 0;
+    CHECK_TRUE(c2.recv_raw(&got, 1));
+    CHECK_TRUE(got == 'Z');
+
+    c2.close();
+    CHECK_TRUE(wait_for(col.closes, 2));
+
+    server.stop();
+    check::end("close_thread");
+}
+
+// A10：Raw 下 stop() 关闭所有连接、不 hang、可重复调用
+void test_raw_stop() {
+    if (!check::selected("raw_stop")) {
+        return;
+    }
+    check::begin("raw_stop");
+
+    auto server = make_raw_server();
+    RawCollector col;
+    wire_raw(server, col);
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+
+    server.stop();
+    CHECK_FALSE(server.running());
+    CHECK_TRUE(wait_for(col.closes, 1));
+    CHECK_TRUE(client.peer_closed());
+    // stop() 在调用线程（这里主线程）回调 on_close（ARCHITECTURE 的线程契约）
+    CHECK_TRUE(col.has_close_thread.load());
+    CHECK_EQ(col.close_thread_hash.load(),
+             std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    server.stop(); // 幂等
+
+    check::end("raw_stop");
+}
+
+// 回调在锁外：在 on_stream 里直接 send —— 若实现持锁回调会死锁
+void test_raw_callback_send() {
+    if (!check::selected("raw_callback")) {
+        return;
+    }
+    check::begin("raw_callback");
+
+    auto server = make_raw_server();
+    RawCollector col;
+    wire_raw(server, col);
+    server.on_stream([&server, &col](ConnectionId id, const std::uint8_t *d, std::size_t n) {
+        const bool accepted = col.on_stream(id, d, n);
+        if (n == 4 && std::memcmp(d, "ping", 4) == 0) {
+            server.send(id, "pong", 4);
+        }
+        return accepted;
+    });
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+    CHECK_TRUE(client.send_raw("ping", 4));
+
+    char buf[4] = {0, 0, 0, 0};
+    CHECK_TRUE(client.recv_raw(buf, 4, 2000));
+    CHECK_TRUE(std::memcmp(buf, "pong", 4) == 0);
+    CHECK_TRUE(wait_bytes(col.bytes, 4));
+
+    client.close();
+    CHECK_TRUE(wait_for(col.closes, 1));
+    server.stop();
+    check::end("raw_callback");
+}
+
+// 多连接隔离：A 的字节/关闭不影响 B
+void test_raw_multi() {
+    if (!check::selected("raw_multi")) {
+        return;
+    }
+    check::begin("raw_multi");
+
+    auto server = make_raw_server();
+    std::atomic<int> connects{0};
+    std::atomic<int> closes{0};
+    std::mutex mu;
+    std::vector<ConnectionId> ids;
+    std::map<ConnectionId, std::vector<std::uint8_t>> parts;
+
+    server.on_connect([&](ConnectionId id) {
+        std::lock_guard<std::mutex> lock(mu);
+        ids.push_back(id);
+        connects.fetch_add(1, std::memory_order_relaxed);
+    });
+    server.on_close([&](ConnectionId) { closes.fetch_add(1, std::memory_order_relaxed); });
+    server.on_stream([&](ConnectionId id, const std::uint8_t *d, std::size_t n) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto &v = parts[id];
+        v.insert(v.end(), d, d + n);
+        return true;
+    });
+    CHECK_TRUE(server.start());
+
+    TestClient a;
+    TestClient b;
+    CHECK_TRUE(a.connect_to(server.port()));
+    CHECK_TRUE(b.connect_to(server.port()));
+    CHECK_TRUE(wait_for(connects, 2));
+
+    ConnectionId id_a = 0;
+    ConnectionId id_b = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        id_a = ids[0];
+        id_b = ids[1];
+    }
+
+    CHECK_TRUE(a.send_raw("AAA", 3));
+    CHECK_TRUE(b.send_raw("BBBB", 4));
+
+    const auto wait_parts = [&](std::size_t na, std::size_t nb) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (parts[id_a].size() >= na && parts[id_b].size() >= nb) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    CHECK_TRUE(wait_parts(3, 4));
+
+    a.close();
+    CHECK_TRUE(wait_for(closes, 1));
+    CHECK_TRUE(b.send_raw("CC", 2));
+    CHECK_TRUE(wait_parts(3, 6));
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        const std::string sa(parts[id_a].begin(), parts[id_a].end());
+        const std::string sb(parts[id_b].begin(), parts[id_b].end());
+        CHECK_EQ(sa, std::string("AAA"));
+        CHECK_EQ(sb, std::string("BBBBCC"));
+    }
+    CHECK_EQ(server.stats().connections, std::size_t{1});
+
+    b.close();
+    CHECK_TRUE(wait_for(closes, 2));
+    server.stop();
+    check::end("raw_multi");
+}
+
+// pending close 存在时立即 stop：不 hang、on_close 不重复
+void test_raw_stop_pending() {
+    if (!check::selected("raw_stop_pending")) {
+        return;
+    }
+    check::begin("raw_stop_pending");
+
+    auto server = make_raw_server();
+    RawCollector col;
+    wire_raw(server, col);
+    CHECK_TRUE(server.start());
+
+    TestClient client;
+    CHECK_TRUE(client.connect_to(server.port()));
+    CHECK_TRUE(wait_for(col.connects, 1));
+    const ConnectionId id = col.id.load();
+    CHECK_TRUE(id != 0);
+
+    server.close(id); // 先挂一个 pending close
+    const auto t0 = std::chrono::steady_clock::now();
+    server.stop(); // 紧接着 stop：不得 hang
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    CHECK_TRUE(ms < 1000);
+    CHECK_FALSE(server.running());
+    CHECK_TRUE(wait_for(col.closes, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_EQ(col.closes.load(), 1);
+    server.stop(); // 幂等
+
+    check::end("raw_stop_pending");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -650,6 +1163,33 @@ int main(int argc, char **argv) {
     }
     if (check::selected("slow_client")) {
         test_slow_client_overflow();
+    }
+    if (check::selected("raw_stream")) {
+        test_raw_stream();
+    }
+    if (check::selected("raw_send")) {
+        test_raw_send();
+    }
+    if (check::selected("raw_reject")) {
+        test_raw_reject();
+    }
+    if (check::selected("raw_handlers")) {
+        test_raw_handlers();
+    }
+    if (check::selected("close_thread")) {
+        test_close_thread();
+    }
+    if (check::selected("raw_stop")) {
+        test_raw_stop();
+    }
+    if (check::selected("raw_callback")) {
+        test_raw_callback_send();
+    }
+    if (check::selected("raw_multi")) {
+        test_raw_multi();
+    }
+    if (check::selected("raw_stop_pending")) {
+        test_raw_stop_pending();
     }
 
     return check::summary();

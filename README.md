@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2.6 协议层返工完成，下一步 M3.2.7 整合**。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a TcpServer Raw/close 完成，下一步 7b core）**。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
@@ -205,7 +205,8 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | 事件订阅与发布（三元组订阅键、Client ID=0、服务级版本） | ✅ |
 | 流式分帧（粘包/半包/长度损坏不可恢复） | ✅ |
 | SOME/IP-SD 报文解析（两种 Entry 分流） | ✅（状态机待 M3.2.9） |
-| TCP 上承载 SOME/IP | ⏳ M3.2.7 |
+| TcpServer Raw 帧模式 + 跨线程 close（M3.2.7a） | ✅（195 checks；旧 LengthPrefix 89 checks 保持全绿） |
+| TCP 上承载 SOME/IP | ⏳ M3.2.7（7b/7c 未完成） |
 | **UDP 传输 / 组播** | ❌ 未实现（M3.2.8） |
 | **SOME/IP-SD 服务发现（Offer/Find/订阅状态机）** | ❌ 未实现（M3.2.9） |
 | **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
@@ -231,7 +232,7 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 - [x] **M2.1 SocketCan**（94 checks · vcan 收发/过滤/批量/扩展 ID）
 - [x] **M2.2 采集管线**（93 checks · TSan 零告警 · epoll + recvmmsg + 背压）
 - [x] **M2.3 DBC 解析**（74 checks · TSan/ASan 零告警 · Intel/Motorola/符号扩展）
-- [x] **M3.1 TCP 网络层**（89 checks · TSan 零告警 · 粘包/半包/背压/超长帧/慢客户端）
+- [x] **M3.1 TCP 网络层**（195 checks · TSan/ASan/UBSan 零告警 · 粘包/半包/背压/超长帧/慢客户端 + M3.2.7a Raw/close 106 checks）
 - [x] **整合：CAN → 解码 → TCP 分发**（端到端 3 场景）
 - [ ] **M3.2 SOME/IP**（当前）
   - [x] **M3.2.1 报文编解码**（207 checks · ASan/UBSan 零告警 · 大端序/边界检查/四类解码错误）
@@ -240,6 +241,9 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
   - [x] **M3.2.4 事件订阅与发布**（196 checks · 三元组订阅键 / Client ID=0 / 服务级版本 / 订阅校验）〔6c 返工 + 收尾〕
   - [x] **M3.2.5 SOME/IP 流式分帧**（106 checks · 粘包/半包/长度损坏不可恢复）
   - [x] **M3.2.6b SOME/IP-SD 解析**（269 checks · 两种 Entry 分流 / 金标 / 四类错误 / 截断扫描）
-  - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（下一步）
+  - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（进行中）
+    - [x] **7a TcpServer Raw 模式 + 跨线程 close**（`test_tcp_server` 89 → 195 checks；TSan/ASan/UBSan 干净；默认 LengthPrefix 行为不变）
+    - [ ] **7b `SomeIpGateway` core**（下一步）
+    - [ ] **7c demo + Python E2E + Wireshark**
 - [ ] M4 可靠性
 - [ ] M5 性能调优与报告
