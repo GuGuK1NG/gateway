@@ -8,8 +8,8 @@
 //  实现要点（契约在头文件；设计讨论在 docs/M3.2.7 §2.2–§2.6）：
 //    - 不 include net/、不建 socket、不建线程；单线程调用
 //    - 配置校验全部在 init() 里一次做完（A12/A12b），失败不半初始化、不可重试
-//    - 服务版本只有一个写入点：init() 内部 configure_service(service, version)
-//      同时写 ServiceServer::register_service 与 EventPublisher::bind_service
+//    - 服务版本只有一个写入点：init() 内同时调用 register_service + bind_service
+//      （configure_service 语义；任一处失败 → init 失败）
 //    - PeerEvent::Data：喂每 Peer 的 Framer；长度非法（framer.broken()）→
 //      先清 Peer 状态，再记录 close 请求（去重）；后续该 Peer 的 Data 忽略
 //    - SD 报文（someip::is_sd_message）只 messages_sd++，不进 ServiceServer

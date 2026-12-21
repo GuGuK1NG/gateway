@@ -99,7 +99,7 @@
 `on_close` 正常也在 IO 线程，但 **`TcpServer::stop()` 会在调用 `stop()` 的线程（主线程）里回调 `on_close`**——
 app 的回调必须线程安全，且停机期队列满时允许丢弃控制事件（否则与主线程等待 `stop()` 形成死锁）。
 
-**版本单一写入点**：`ServiceServer` 与 `EventPublisher` 各有一张服务版本表；**只有 core 的 `configure_service(service, version)` 可以同时写两张表**，其余模块不得分别注册同一服务。
+**版本单一写入点**：`ServiceServer` 与 `EventPublisher` 各有一张服务版本表；**只有 core 的 `init()` 内唯一写入点（`configure_service(service, version)` 语义，当前内联）可以同时写两张表**，其余模块不得分别注册同一服务。
 
 ---
 

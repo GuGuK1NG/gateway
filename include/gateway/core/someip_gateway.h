@@ -5,7 +5,7 @@
 // ===========================================================================
 //
 //  拥有全部 SOME/IP 运行期状态：
-//    - ServiceServer / EventPublisher 两张服务版本表（经单一 configure_service 写入）
+//    - ServiceServer / EventPublisher 两张服务版本表（init() 内唯一写入点同时写两张表）
 //    - 每 Peer 一个 Framer（TCP 字节流分帧）
 //    - 信号 → 事件映射 + 最新 payload 缓存 + 周期调度
 //    - 静态订阅（M3.2.7 无 SD 的部署形态；M3.2.9 接 SD 动态订阅）
@@ -208,6 +208,8 @@ public:
 
     /// 处理一帧 CAN：DBC 解码，匹配规则字段并更新最新值。
     /// 未 init → no-op；未匹配任何字段的帧只计 can_frames。
+    /// 某个字段的信号在后续帧里缺失（例如 DLC 不够、decode 没返回该信号）时**保留上次值**，
+    /// 字段不会失效；`has_value`/`all_present` 只增不减（"至少收到过一次 + 重复最新值"语义）。
     void handle_can_frame(const can::CanFrame &frame);
 
     /// 周期调度：now_ms 为单调时钟毫秒（由 app 传入；测试可瞬间推进）。

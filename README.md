@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a Raw/close、7b core 完成，下一步 7c demo/E2E）**。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a Raw/close、7b core 完成；7c 脚本与契约已就绪，demo 验收后收尾）**。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
@@ -155,6 +155,81 @@ cansend vcan0 400#1234000000000000    # WheelSpeed=46.6km/h
 | `decoded` | = `total` | 小于 total → 有未知 ID（DBC 不匹配） |
 | `dropped` | 0 | > 0 → 下游处理不过来，队列满 |
 | `q` | 0–10 | 持续接近 1024 → 消费端太慢 |
+
+---
+
+## SOME/IP over TCP（M3.2.7c）
+
+> 链路：CAN → DBC 解码 → `SomeIpGateway`（core）→ `TcpServer` Raw（SOME/IP `Length` 分帧）→ TCP 客户端。
+> **没有 4 字节长度前缀**；静态订阅用 `--static-subscribe`（演示便利 / 无 SD 的静态服务连接，SWS_CM_02201/02202/02203），SD 动态订阅在 M3.2.9。
+> 7a/7b 已完成；7c 的 `demo_someip_gateway`、`app/can_source`、`app/peer_bridge` 由你实现，下面脚本与契约已就绪。
+
+固定配置（`--dbc tests/data/sample.dbc`）：
+
+| 项 | 值 |
+|---|---|
+| 服务 / 版本 / 实例 | `0x1234` / `1` / `1` |
+| EngineData 事件 | `0x1234:0x8001`，组 1，周期 20ms，payload = f32 rpm + f32 degC；金标 `44 91 A0 00 C2 70 00 00`（`3E8#3412EC0000000000`） |
+| VehicleStatus 事件 | `0x1234:0x8002`，组 2，周期 50ms，payload = f32 km/h + u8 brake；金标 `42 3A 66 66 01`（`400#1234100000000000`） |
+| 方法 | `0x0001 GetEngineData`、`0x0002 GetVehicleStatus` → 返回最近一次事件 payload；未发布过 → `RESPONSE + NotReady` |
+
+### 启动与手工请求
+
+```bash
+# 1) 建 vcan（只需一次）
+sudo ./scripts/setup_vcan.sh
+# 2) 编译
+cmake --build ~/build/debug -j4
+# 3) 启动 SOME/IP 网关（--simulate 自己发帧；去掉则用 cansend 手工注入）
+~/build/debug/app/demo_someip_gateway \
+    --iface vcan0 --dbc tests/data/sample.dbc --tcp-port 30501 \
+    --simulate --static-subscribe --duration 30 &
+
+# 4) 另开终端：发 GetEngineData 并听 2s 通知
+python3 scripts/someip_client.py --port 30501 --method 0x0001 --listen 2
+```
+
+手工 `cansend`（确定性金标）：
+
+```bash
+cansend vcan0 3E8#3412EC0000000000     # EngineSpeed=1165.0rpm, CoolantTemp=-60.0degC
+cansend vcan0 400#1234100000000000     # WheelSpeed=46.60km/h, BrakeActive=1
+# 随后用 someip_client.py 请求 0x0001 / 0x0002
+```
+
+### 端到端测试（A30–A44）
+
+```bash
+python3 scripts/test_someip_e2e.py                 # 全部场景
+python3 scripts/test_someip_e2e.py golden events   # 只跑指定场景
+python3 scripts/test_someip_e2e.py --list
+```
+
+覆盖：`golden`（NotReady→cansend→金标、无静态订阅不收通知）、`events`（`--simulate --static-subscribe` 下
+RESPONSE+NOTIFICATION 交错、双客户端、一个断开另一个继续、`[stats]`）、`framing`（半包/粘包/坏内容跳过/错误码/
+非法 Length 只断该连接）、`exit`（`--duration` 与 SIGTERM 返回 0、5s 内退出）。
+
+前提：`vcan0` 已建、demo 已编译、有 `cansend`。E2E 期望 demo 使用上表的 20ms/50ms 周期；脚本按 0.5×–2× 容差断言。
+
+### 抓包与 Wireshark（A35/A36/A44）
+
+```bash
+# 需要 root（tcpdump 抓 loopback）；固定端口 30501 便于 Decode As
+sudo ./scripts/capture_someip.sh --port 30501 --out docs/capture_someip.pcap
+# 若装了 tshark：自动用 `-d tcp.port==30501,someip` 校验 someip.messageid / someip.message_type
+# 没有 tshark：脚本打印 Wireshark 手动步骤
+```
+
+Wireshark 手动验证：
+
+1. 打开 `docs/capture_someip.pcap`（`.pcap` 已加入 `.gitignore`，不入源码库）；
+2. 首选项 → Protocols → **SOME/IP** 启用；或右键报文 → **Decode As → SOME/IP**（TCP 端口 30501）；
+3. 显示过滤器输入 `someip`；
+4. 预期看到 REQUEST / RESPONSE / NOTIFICATION（`0x1234:0x8001`、`0x1234:0x8002`），payload 与上表金标对照；
+5. 前置检查：`tshark -G protocols | grep -i someip`；SOME/IP dissector 默认不启用端口/启发式，必须先启用/Decode As；
+6. pcap 在 loopback 抓取；**没有 SD 的 Offer/Subscribe 是预期**（M3.2.7 是静态订阅演示模式）。
+
+Wireshark 截图由你抓取放 `docs/`（A36）；截图落地前「已实现矩阵」里 Wireshark 行保持 ⏳。
 
 ---
 
