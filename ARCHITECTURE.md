@@ -187,9 +187,9 @@ UDP 30490 收到 SD 报文（NOTIFICATION, 0xFFFF:0x8100）
 | **ID 范围** | service `0x0001..0xFFFE`；instance 本地 `0x0001..0xFFFE`（`0xFFFF` 通配仅 FindService）；method `0x0001..0x7FFF`；event `0x8000..0xFFFE`；eventgroup `0x0001..0xFFFE`（常量见 `someip/message.h`） |
 | 事件订阅（M3.2.7） | 无 SD 时用**静态订阅**（`Config::static_subscriptions`）：每个 Peer 连接即订阅配置的 key；SD 动态订阅在 M3.2.9，两条路径并存（SD 是规范可选的） |
 
-> **TCP 分帧的现实问题**：M3.1 的 `TcpServer` 当前用 `[4B 长度][payload]`。
-> M3.2.7 会加 `Options::framing = Raw` 让上层用 `Framer` 按 SOME/IP 的 `Length` 分帧。
-> 默认值保持 `LengthPrefix`，M3.1 的 89 个测试不受影响。
+> **TCP 分帧的现实问题**：M3.1 的 `TcpServer` 用 `[4B 长度][payload]`。
+> M3.2.7a 已加 `Options::framing = Raw`（`on_stream` + 跨线程 `close()`），上层用 `Framer` 按 SOME/IP 的 `Length` 分帧；
+> 默认值仍为 `LengthPrefix`，M3.1 的 89 checks 保持全绿。
 
 ---
 

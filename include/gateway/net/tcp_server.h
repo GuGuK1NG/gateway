@@ -167,7 +167,8 @@ namespace gateway::net
         void on_connect(ConnectionHandler handler);
         void on_close(ConnectionHandler handler);
 
-        /// Raw 模式字节流回调。必须在 start() 之前调用。
+        /// Raw 模式字节流回调。必须在 start() 之前调用；start() 成功后不得清空
+        /// （Raw 模式下回调为空会导致读到的字节被丢弃，而 frames_in 仍会计数）。
         void on_stream(StreamHandler handler);
 
         /// 启动监听并起 IO 线程。

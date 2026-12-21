@@ -69,6 +69,11 @@ add_library(gateway_someip STATIC
     src/someip/sd.cpp)
 target_link_libraries(gateway_someip PUBLIC gateway_base)
 
+# ---- 应用核心（M3.2.7b：单线程事件循环，不依赖 net/） ----
+add_library(gateway_core STATIC
+    src/core/someip_gateway.cpp)
+target_link_libraries(gateway_core PUBLIC gateway_base gateway_can gateway_someip)
+
 # ---- 可执行程序 ----
 add_subdirectory(app)
 

@@ -51,3 +51,9 @@ add_test(NAME someip.framer COMMAND test_someip_framer)
 add_executable(test_someip_sd test_someip_sd.cpp)
 target_link_libraries(test_someip_sd PRIVATE gateway_someip)
 add_test(NAME someip.sd COMMAND test_someip_sd)
+
+add_executable(test_gateway_core test_gateway_core.cpp)
+target_link_libraries(test_gateway_core PRIVATE gateway_core)
+target_compile_definitions(test_gateway_core PRIVATE
+    DBC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+add_test(NAME core.someip_gateway COMMAND test_gateway_core)

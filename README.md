@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a TcpServer Raw/close 完成，下一步 7b core）**。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a Raw/close、7b core 完成，下一步 7c demo/E2E）**。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
@@ -18,10 +18,11 @@ gateway/
 │   ├── base/                    无锁队列、线程池、PeerId
 │   ├── can/                     SocketCAN、采集管线、DBC
 │   ├── net/                     TcpServer（epoll）
-│   └── someip/                  message / service / client / event / framer / sd
-├── src/{can,net,someip}/        对应实现
+│   ├── someip/                  message / service / client / event / framer / sd
+│   └── core/                    SomeIpGateway（单线程事件循环，无 socket）
+├── src/{can,net,someip,core}/   对应实现
 ├── app/                         demo（文本分发；SOME/IP 整合在 M3.2.7）
-├── tests/                       check.h + 13 个套件
+├── tests/                       check.h + 14 个套件
 ├── scripts/                     check.sh、E2E、抓包、vcan 配置
 └── bench/                       SPSC 吞吐基准
 ```
@@ -206,12 +207,13 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | 流式分帧（粘包/半包/长度损坏不可恢复） | ✅ |
 | SOME/IP-SD 报文解析（两种 Entry 分流） | ✅（状态机待 M3.2.9） |
 | TcpServer Raw 帧模式 + 跨线程 close（M3.2.7a） | ✅（195 checks；旧 LengthPrefix 89 checks 保持全绿） |
-| TCP 上承载 SOME/IP | ⏳ M3.2.7（7b/7c 未完成） |
+| SomeIpGateway core：配置校验 / 静态订阅 / 周期事件 / LatestMethod（M3.2.7b） | ✅（299 checks；单线程、不碰 socket） |
+| TCP 上承载 SOME/IP（demo + E2E） | ⏳ M3.2.7c |
 | **UDP 传输 / 组播** | ❌ 未实现（M3.2.8） |
 | **SOME/IP-SD 服务发现（Offer/Find/订阅状态机）** | ❌ 未实现（M3.2.9） |
 | **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
 | **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
-| Wireshark 抓包验证 | ⏳ M3.2.7 |
+| Wireshark 抓包验证 | ⏳ M3.2.7c |
 
 > ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「符合 SOME/IP over TCP 规范」「支持 4 字节对齐」——这三项目前都没有。
 >
@@ -243,7 +245,7 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
   - [x] **M3.2.6b SOME/IP-SD 解析**（269 checks · 两种 Entry 分流 / 金标 / 四类错误 / 截断扫描）
   - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（进行中）
     - [x] **7a TcpServer Raw 模式 + 跨线程 close**（`test_tcp_server` 89 → 195 checks；TSan/ASan/UBSan 干净；默认 LengthPrefix 行为不变）
-    - [ ] **7b `SomeIpGateway` core**（下一步）
-    - [ ] **7c demo + Python E2E + Wireshark**
+    - [x] **M3.2.7b core：SomeIpGateway**（299 checks · 配置校验/静态订阅/周期事件/LatestMethod · 不依赖 net/）
+    - [ ] **7c demo + Python E2E + Wireshark**（下一步：`demo_someip_gateway` / `can_source` / `peer_bridge` / E2E 脚本）
 - [ ] M4 可靠性
 - [ ] M5 性能调优与报告
