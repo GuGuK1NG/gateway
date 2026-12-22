@@ -66,6 +66,8 @@ constexpr bool is_valid_peer_id(PeerId id) noexcept {
     return kind == TransportKind::Tcp || kind == TransportKind::Udp;
 }
 
+
+
 /// 无效值。用于"没有对端"的场景（例如本地定时器触发）
 inline constexpr PeerId kInvalidPeerId = 0;
 

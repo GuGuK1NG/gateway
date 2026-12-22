@@ -28,6 +28,10 @@ add_executable(test_tcp_server test_tcp_server.cpp)
 target_link_libraries(test_tcp_server PRIVATE gateway_net Threads::Threads)
 add_test(NAME net.tcp_server COMMAND test_tcp_server)
 
+add_executable(test_udp_server test_udp_server.cpp)
+target_link_libraries(test_udp_server PRIVATE gateway_net Threads::Threads)
+add_test(NAME net.udp_server COMMAND test_udp_server)
+
 add_executable(test_someip_message test_someip_message.cpp)
 target_link_libraries(test_someip_message PRIVATE gateway_someip)
 add_test(NAME someip.message COMMAND test_someip_message)

@@ -201,6 +201,7 @@ mapping = [
     ("M3.2.5 SOME/IP 流式分帧", "test_someip_framer"),
     ("M3.2.6b SOME/IP-SD 解析", "test_someip_sd"),
     ("M3.2.7b core", "test_gateway_core"),
+    ("M3.2.8 net/udp_server", "test_udp_server"),
 ]
 
 bad = 0

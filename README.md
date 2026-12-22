@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合完成（7a/7b/7c + Wireshark 截图 A36 通过）**；下一步 M3.2.8 UDP / M3.2.9 SD 状态机。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合完成**；**M3.2.8 UDP 进行中（net/udp_server 96 checks 完成）**；下一步 M3.2.9 SD 状态机。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
@@ -22,7 +22,7 @@ gateway/
 │   └── core/                    SomeIpGateway（单线程事件循环，无 socket）
 ├── src/{can,net,someip,core}/   对应实现
 ├── app/                         demo_can_gateway（文本分发）+ demo_someip_gateway（SOME/IP，7c）
-├── tests/                       check.h + 14 个套件
+├── tests/                       check.h + 15 个套件
 ├── scripts/                     check.sh、E2E、抓包、vcan 配置
 └── bench/                       SPSC 吞吐基准
 ```
@@ -304,7 +304,7 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | SomeIpGateway core：配置校验 / 静态订阅 / 周期事件 / LatestMethod（M3.2.7b） | ✅（299 checks；单线程、不碰 socket） |
 | demo_someip_gateway + can_source + peer_bridge（M3.2.7c） | ✅（E2E 4 场景通过；ASan/UBSan 下 E2E 通过） |
 | TCP 上承载 SOME/IP（demo + E2E） | ✅（真实 vcan0 E2E：golden/events/framing/exit；静态订阅演示模式，无 SD） |
-| **UDP 传输 / 组播** | ❌ 未实现（M3.2.8） |
+| **UDP 传输 / 组播** | ⏳ M3.2.8（`net/udp_server` 96 checks 完成；core/PeerBridge/demo/E2E 进行中；组播/SD 留 M3.2.9） |
 | **SOME/IP-SD 服务发现（Offer/Find/订阅状态机）** | ❌ 未实现（M3.2.9） |
 | **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
 | **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
@@ -343,5 +343,9 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
     - [x] **M3.2.7b core：SomeIpGateway**（299 checks · 配置校验/静态订阅/周期事件/LatestMethod · 不依赖 net/）
     - [x] **7c app + E2E**（`can_source` / `peer_bridge` / `demo_someip_gateway`；`test_someip_e2e.py` 4 场景通过；A28 `test_integration.py` 3 场景通过；ASan/UBSan E2E 通过）
     - [x] **Wireshark 截图**（A36：`docs/wireshark_someip.png` 三窗格 + someip 过滤 + 0x8002 Length 13 展开树；pcap 不入库）
+  - [ ] **M3.2.8 UDP 传输**（进行中）
+    - [x] **M3.2.8 net/udp_server**（96 checks · loopback / PeerId 编解码 / MSG_TRUNC 超限 / stats；A60）
+    - [ ] core UDP（`udp_peers_` 首包隐式建 Peer、7 步顺序、max_udp_peers、Stats 细分）
+    - [ ] `PeerBridge` 双传输 + demo `--udp-port` + UDP E2E
 - [ ] M4 可靠性
 - [ ] M5 性能调优与报告

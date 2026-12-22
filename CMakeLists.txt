@@ -56,7 +56,8 @@ target_link_libraries(gateway_can PUBLIC gateway_base Threads::Threads)
 
 # ---- 网络层 ----
 add_library(gateway_net STATIC
-    src/net/tcp_server.cpp)
+    src/net/tcp_server.cpp
+    src/net/udp_server.cpp)
 target_link_libraries(gateway_net PUBLIC gateway_base Threads::Threads)
 
 # ---- SOME/IP 层 ----
