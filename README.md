@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合完成（7a/7b/7c + Wireshark 截图）**；下一步 M3.2.8 UDP / M3.2.9 SD 状态机。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a/7b/7c app + E2E 完成；Wireshark 截图待重做）**；下一步 M3.2.8 UDP / M3.2.9 SD 状态机。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
@@ -21,7 +21,7 @@ gateway/
 │   ├── someip/                  message / service / client / event / framer / sd
 │   └── core/                    SomeIpGateway（单线程事件循环，无 socket）
 ├── src/{can,net,someip,core}/   对应实现
-├── app/                         demo（文本分发；SOME/IP 整合在 M3.2.7）
+├── app/                         demo_can_gateway（文本分发）+ demo_someip_gateway（SOME/IP，7c）
 ├── tests/                       check.h + 14 个套件
 ├── scripts/                     check.sh、E2E、抓包、vcan 配置
 └── bench/                       SPSC 吞吐基准
@@ -162,7 +162,7 @@ cansend vcan0 400#1234000000000000    # WheelSpeed=46.6km/h
 
 > 链路：CAN → DBC 解码 → `SomeIpGateway`（core）→ `TcpServer` Raw（SOME/IP `Length` 分帧）→ TCP 客户端。
 > **没有 4 字节长度前缀**；静态订阅用 `--static-subscribe`（演示便利 / 无 SD 的静态服务连接，SWS_CM_02201/02202/02203），SD 动态订阅在 M3.2.9。
-> 7a/7b/7c 已完成并经真实 E2E 验证；Wireshark 抓包截图见 `docs/wireshark_someip.png`（A36）。
+> 7a/7b/7c app + E2E 已完成并经真实 vcan0 验证；**Wireshark 截图待重做**（旧图未启用 SOME/IP dissector，不作 A36 证据）。
 
 固定配置（`--dbc tests/data/sample.dbc`）：
 
@@ -232,15 +232,25 @@ Wireshark 手动验证：
 5. 前置检查：`tshark -G protocols | grep -i someip`；SOME/IP dissector 默认不启用端口/启发式，必须先启用/Decode As；
 6. pcap 在 loopback 抓取；**没有 SD 的 Offer/Subscribe 是预期**（M3.2.7 是静态订阅演示模式）。
 
-Wireshark 截图（A36，`docs/wireshark_someip.png`）：
+### Wireshark 截图（A36，待重做）
 
-![Wireshark: SOME/IP over TCP](docs/wireshark_someip.png)
+> ⏳ **旧截图未启用 SOME/IP dissector**：Protocol 列仍是 TCP、Info 是 `[ACK]/PSH`、详情树只有 TCP Data，
+> 不能作为 A35/A36 证据，已移除。
+> pcap 本身是好的（`docs/capture_someip.pcap`，173 包；已核对含 `0x12348001`/`0x12348002` 与
+> REQUEST/RESPONSE/NOTIFICATION），只需在 Wireshark 里真正启用 SOME/IP 后重截。
 
-> 截图对照：`0x1234:0x8001` EngineData payload = `44 91 A0 00 C2 70 00 00`（f32 1165.0 rpm + f32 -60.0 degC）；
-> `0x1234:0x8002` VehicleStatus payload = `42 3A 66 66 01`（f32 46.60 km/h + u8 brake=1）；方法 `0x0001` 的 REQUEST/RESPONSE 同连接出现。
-> 抓包 pcap（`docs/capture_someip.pcap`）只作本机证据、已 `.gitignore` 不入源码库；截图入库。
-> 本机无 `tshark`，`capture_someip.sh` 走 A44 允许的 fallback（打印 Wireshark 手动步骤）；pcap 中已确认含
-> `0x12348001`/`0x12348002` 与 REQUEST/RESPONSE/NOTIFICATION。
+**重做步骤（Windows Wireshark）**：
+
+1. 打开 `docs/capture_someip.pcap`；
+2. **右键任意帧 → Decode As…** → 左侧选 `TCP port 30501`（或类似端口项）→ 右侧选 **SOME/IP** → OK；
+   （或首选项 → Protocols → SOME/IP 启用并把 30501 加进 TCP 端口）
+3. 显示过滤器输入 `someip`；确认 Protocol 列变成 **SOME/IP**、Info 列出现 `Request` / `Notification`；
+4. 选中一条 Notification（`0x1234:0x8002` VehicleStatus，16B 头 + 5B payload），展开 SOME/IP 树，截图需能看见：
+   Message ID、Length、Client ID=0x0000、Session ID=0x0000、Protocol/Interface Version=1、Message Type=0x02；
+   同时对照 payload 金标 `42 3A 66 66 01`（EngineData `0x1234:0x8001` = `44 91 A0 00 C2 70 00 00` 也建议体现）；
+5. 覆盖保存为 `docs/wireshark_someip.png`，交回核对后再把本行/矩阵 Wireshark 改为 ✅。
+
+> pcap 已 `.gitignore` 不入源码库；截图入库。本机无 `tshark`，`capture_someip.sh` 走 A44 允许的 fallback（打印 Wireshark 手动步骤）。
 
 ---
 
@@ -300,7 +310,7 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | **SOME/IP-SD 服务发现（Offer/Find/订阅状态机）** | ❌ 未实现（M3.2.9） |
 | **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
 | **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
-| Wireshark 抓包验证 | ✅（`docs/wireshark_someip.png`；pcap 不入库；tshark 缺失时走 A44 fallback） |
+| Wireshark 抓包验证 | ⏳ M3.2.7c（pcap 已产出并核对；截图未启用 SOME/IP，待重做 A36） |
 
 > ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「完整实现 SOME/IP over TCP 规范」「支持 4 字节对齐」——TCP 承载已实现，但只是子集：**无 SOME/IP-TP、无 4 字节对齐、无 SD/UDP**，这三项不要写成已实现。
 >
@@ -330,10 +340,10 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
   - [x] **M3.2.4 事件订阅与发布**（196 checks · 三元组订阅键 / Client ID=0 / 服务级版本 / 订阅校验）〔6c 返工 + 收尾〕
   - [x] **M3.2.5 SOME/IP 流式分帧**（106 checks · 粘包/半包/长度损坏不可恢复）
   - [x] **M3.2.6b SOME/IP-SD 解析**（269 checks · 两种 Entry 分流 / 金标 / 四类错误 / 截断扫描）
-  - [x] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（7a/7b/7c + 截图完成）
+  - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（app/E2E 完成；待 Wireshark 截图重做）
     - [x] **7a TcpServer Raw 模式 + 跨线程 close**（`test_tcp_server` 89 → 195 checks；TSan/ASan/UBSan 干净；默认 LengthPrefix 行为不变）
     - [x] **M3.2.7b core：SomeIpGateway**（299 checks · 配置校验/静态订阅/周期事件/LatestMethod · 不依赖 net/）
     - [x] **7c app + E2E**（`can_source` / `peer_bridge` / `demo_someip_gateway`；`test_someip_e2e.py` 4 场景通过；A28 `test_integration.py` 3 场景通过；ASan/UBSan E2E 通过）
-    - [x] **Wireshark 截图**（A36：`docs/wireshark_someip.png`；pcap 不入库；截图对照金标见「SOME/IP over TCP」章节）
+    - [ ] **Wireshark 截图**（A36：旧图未启用 SOME/IP dissector，已移除；按「SOME/IP over TCP」章节步骤重截并覆盖 `docs/wireshark_someip.png`）
 - [ ] M4 可靠性
 - [ ] M5 性能调优与报告
