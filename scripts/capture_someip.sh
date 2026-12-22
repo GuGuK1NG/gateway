@@ -193,7 +193,7 @@ if command -v tshark >/dev/null 2>&1; then
     echo
     echo "tshark 校验（Decode As: tcp.port==$PORT → someip）："
     TS_OUT="$(tshark -r "$OUT" -d "tcp.port==$PORT,someip" -Y someip \
-        -T fields -E separator='|' -e someip.messageid -e someip.message_type 2>/dev/null || true)"
+        -T fields -E separator='|' -e someip.messageid -e someip.messagetype 2>/dev/null || true)"
     TS_COUNT="$(printf '%s\n' "$TS_OUT" | grep -c . || true)"
     if [[ "$TS_COUNT" -gt 0 ]]; then
         printf '%s\n' "$TS_OUT" | head -n 12 | sed 's/^/  /'

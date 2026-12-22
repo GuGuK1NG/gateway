@@ -246,8 +246,8 @@ Wireshark 手动验证：
    （或首选项 → Protocols → SOME/IP 启用并把 30501 加进 TCP 端口）
 3. 显示过滤器输入 `someip`；确认 Protocol 列变成 **SOME/IP**。
    Info 列会显示 `SOME/IP (Service ID: 0x1234, Method ID: …, Length: …)`——**不会出现 Request/Notification 字样**；
-   报文类型看展开树里的 **Message Type**，或右键列头加一列自定义字段 `someip.message_type`
-   （部分版本字段名为 `someip.messagetype`，以输入时的自动补全为准）。
+   报文类型看展开树里的 **Message Type**，或右键列头加一列自定义字段 `someip.messagetype`
+   （Wireshark 官方字段名；`someip.messageid`/`someip.clientid`/`someip.sessionid`/`someip.interfaceversion` 等同理无下划线）。
 4. 选一条 **`Method ID: 0x8002`、`Length: 13`** 的帧（VehicleStatus Notification，16B 头 + 5B payload），
    **点开 SOME/IP Protocol 节点**，截图需能看见：Message ID `0x1234:0x8002`、Length、Client ID=0x0000、
    Session ID=0x0000、Protocol Version=1、Interface Version=1、**Message Type=Notification (0x02)**、Return Code；
