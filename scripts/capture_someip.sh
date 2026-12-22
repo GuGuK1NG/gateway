@@ -11,19 +11,33 @@
 #   sudo ./scripts/capture_someip.sh
 #   sudo ./scripts/capture_someip.sh --port 30501 --out docs/capture_someip.pcap
 #   sudo ./scripts/capture_someip.sh --client-listen 3 --duration 8
+#   sudo ./scripts/capture_someip.sh --bin "$HOME/build/debug/app/demo_someip_gateway"
+#
+# 注意：sudo 通常会把 HOME 重置为 /root；脚本会用 SUDO_USER 的真实 home 查找 demo，
+#       也可以用 --bin 或环境变量 GATEWAY_SOMEIP_BIN 显式指定 demo 路径。
+#       脚本自身要由 root 运行（tcpdump 抓 loopback 需要 CAP_NET_RAW）。
 #
 # 前置：
 #   - vcan0 已建（sudo ./scripts/setup_vcan.sh）
 #   - demo 已编译（cmake --build ~/build/debug -j4）
 #   - tcpdump 可用；root 权限（或 CAP_NET_RAW）
-#   - 可选：tshark（有则自动用 `-d tcp.port==<PORT>,someip` 校验；没有则打印 Wireshark 手动步骤）
+#   - 可选：tshark（有则自动用 `-d tcp.port==<PORT>,someip` 校验 REQUEST/RESPONSE/NOTIFICATION
+#     与 0x12348001/0x12348002；没有则打印 Wireshark 手动步骤）
 #
 # 不需要 SD：M3.2.7 是静态订阅演示模式（无 SD 部署），pcap 里没有 Offer/Subscribe 是预期。
 set -euo pipefail
 
 ORIG_ARGS=("$@")
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${GATEWAY_SOMEIP_BIN:-$HOME/build/debug/app/demo_someip_gateway}"
+
+USER_HOME="$HOME"
+if [[ -n "${SUDO_USER:-}" ]]; then
+    SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [[ -n "$SUDO_HOME" ]]; then
+        USER_HOME="$SUDO_HOME"
+    fi
+fi
+BIN="${GATEWAY_SOMEIP_BIN:-$USER_HOME/build/debug/app/demo_someip_gateway}"
 DBC="$ROOT/tests/data/sample.dbc"
 CLIENT="$ROOT/scripts/someip_client.py"
 
@@ -34,13 +48,14 @@ CLIENT_LISTEN=2
 DURATION=8
 
 usage() {
-    sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --port) PORT="${2:?--port 需要一个端口}"; shift 2 ;;
         --out) OUT="${2:?--out 需要一个文件路径}"; shift 2 ;;
+        --bin) BIN="${2:?--bin 需要一个 demo 路径}"; shift 2 ;;
         --iface) IFACE="${2:?--iface 需要接口名}"; shift 2 ;;
         --client-listen) CLIENT_LISTEN="${2:?--client-listen 需要秒数}"; shift 2 ;;
         --duration) DURATION="${2:?--duration 需要秒数}"; shift 2 ;;
@@ -178,12 +193,33 @@ if command -v tshark >/dev/null 2>&1; then
     echo
     echo "tshark 校验（Decode As: tcp.port==$PORT → someip）："
     TS_OUT="$(tshark -r "$OUT" -d "tcp.port==$PORT,someip" -Y someip \
-        -T fields -e someip.messageid -e someip.message_type 2>/dev/null || true)"
+        -T fields -E separator='|' -e someip.messageid -e someip.message_type 2>/dev/null || true)"
     TS_COUNT="$(printf '%s\n' "$TS_OUT" | grep -c . || true)"
     if [[ "$TS_COUNT" -gt 0 ]]; then
         printf '%s\n' "$TS_OUT" | head -n 12 | sed 's/^/  /'
-        echo "  [ OK ] pcap 中可解析出 SOME/IP 报文（$TS_COUNT 条）"
-        echo "  提示：期望同时看到 REQUEST / RESPONSE / NOTIFICATION；若只看到部分，增大 --client-listen。"
+        MISSING=""
+        printf '%s\n' "$TS_OUT" | grep -Eiq '12348001|1234[^0-9A-Fa-f]*8001' \
+            || MISSING+=" messageid(0x12348001)"
+        printf '%s\n' "$TS_OUT" | grep -Eiq '12348002|1234[^0-9A-Fa-f]*8002' \
+            || MISSING+=" messageid(0x12348002)"
+        has_type() {
+            printf '%s\n' "$TS_OUT" | awk -F'|' -v re="$1" '{
+                v=$2; gsub(/[ \t\r]/,"",v);
+                if (v ~ re) { found=1 }
+            } END { exit(found ? 0 : 1) }'
+        }
+        has_type '^(0x0?0|0)$' || MISSING+=" REQUEST(0x00)"
+        has_type '^(0x80|128)$' || MISSING+=" RESPONSE(0x80)"
+        has_type '^(0x0?2|2)$' || MISSING+=" NOTIFICATION(0x02)"
+        if [[ -z "$MISSING" ]]; then
+            echo "  [ OK ] pcap 中可解析出 SOME/IP 报文（$TS_COUNT 条），含 REQUEST/RESPONSE/NOTIFICATION 与 0x12348001/0x12348002"
+        else
+            echo "  [FAIL] tshark 解析到 $TS_COUNT 条 SOME/IP，但缺少：$MISSING" >&2
+            echo "  观察到的 (messageid|message_type)：" >&2
+            printf '%s\n' "$TS_OUT" | head -n 12 | sed 's/^/    /' >&2
+            echo "  手工核对：tshark -r \"$OUT\" -d tcp.port==$PORT,someip -Y someip -V | head" >&2
+            exit 1
+        fi
     else
         echo "  [FAIL] tshark 没有解析出 any someip 字段（检查 dissector / 端口映射）" >&2
         echo "  手工验证：tshark -r \"$OUT\" -d tcp.port==$PORT,someip -Y someip -V | head" >&2

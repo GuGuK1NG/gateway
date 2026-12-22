@@ -283,7 +283,8 @@ int main(int argc, char **argv)
         const auto col = can_source.collector_stats();
         std::printf(
             "[stats] t=%.1fs peers=%llu can=%llu rx=%llu q=%zu msgs_in=%llu msgs_out=%llu sd=%llu "
-            "req=%llu resp=%llu err=%llu rnr=%llu ev_pub=%llu ev_del=%llu broken=%llu drop=%llu\n",
+            "req=%llu resp=%llu err=%llu rnr=%llu ev_pub=%llu ev_del=%llu broken=%llu drop=%llu "
+            "ctrl_drop=%llu\n",
             static_cast<double>(ms) / 1000.0,
             static_cast<unsigned long long>(cs.peers_active),
             static_cast<unsigned long long>(cs.can_frames),
@@ -299,7 +300,8 @@ int main(int argc, char **argv)
             static_cast<unsigned long long>(es.published),
             static_cast<unsigned long long>(es.delivered),
             static_cast<unsigned long long>(cs.broken_streams),
-            static_cast<unsigned long long>(col.dropped));
+            static_cast<unsigned long long>(col.dropped),
+            static_cast<unsigned long long>(bridge.dropped_control_events()));
         std::fflush(stdout);
     };
 

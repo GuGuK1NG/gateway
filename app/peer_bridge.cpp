@@ -22,6 +22,7 @@ bool PeerBridge::start(const std::string &bind_addr, std::uint16_t port)
         return false;
     }
     stopping_.store(false, std::memory_order_relaxed);
+    dropped_control_.store(0, std::memory_order_relaxed);
 
     // 上一轮残留的事件不要带进新一轮（start 时主循环尚未消费）
     {
@@ -155,9 +156,13 @@ void PeerBridge::on_tcp_connect(net::ConnectionId id)
     if (!enqueue_control(std::move(event)))
     {
         // 运行期重试超时：放弃该 peer，关闭连接（core 从不知道它，残留 Data 会被忽略）。
-        if (!stopping_.load(std::memory_order_relaxed) && tcp_server_)
+        if (!stopping_.load(std::memory_order_relaxed))
         {
-            tcp_server_->close(id);
+            dropped_control_.fetch_add(1, std::memory_order_relaxed);
+            if (tcp_server_)
+            {
+                tcp_server_->close(id);
+            }
         }
     }
 }
@@ -168,8 +173,14 @@ void PeerBridge::on_tcp_close(net::ConnectionId id)
     event.kind = core::PeerEvent::Kind::Closed;
     event.peer = base::make_peer_id(base::TransportKind::Tcp, id);
 
-    // 失败时丢弃：停机期丢弃；运行期超时也只丢控制事件（core 侧会因未知 Peer/后续重连自洽）。
-    (void)enqueue_control(std::move(event));
+    // 停机期由 stopping_ 直接丢弃；运行期 50ms 超时也只丢控制事件。
+    // 注意：丢失 Closed 时 PeerId 不复用、不会自愈，core 可能保留该 peer 的 Framer/订阅直到重启；
+    // 因此计入 dropped_control_events()（正常为 0），在 [stats] 里可见。
+    if (!enqueue_control(std::move(event)) &&
+        !stopping_.load(std::memory_order_relaxed))
+    {
+        dropped_control_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool PeerBridge::on_tcp_stream(net::ConnectionId id, const std::uint8_t *data, std::size_t len)

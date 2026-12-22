@@ -52,6 +52,13 @@ public:
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
     const std::string &error() const noexcept { return error_; }
 
+    /// 运行期 Connected/Closed 有界重试 50ms 仍失败而被丢弃的控制事件数。
+    /// 正常应为 0；若 >0，极少数情况下 core 可能残留已断开 peer 的 Framer/订阅直到重启。
+    std::uint64_t dropped_control_events() const noexcept
+    {
+        return dropped_control_.load(std::memory_order_relaxed);
+    }
+
     /// 主循环消费：把最多 max_events 条 PeerEvent 交给 core（默认 256）。
     /// 返回实际处理条数。
     std::size_t drain_events(core::SomeIpGateway &core, std::size_t max_events = 256);
@@ -73,6 +80,7 @@ private:
     base::MpmcQueue<core::PeerEvent, kQueueCapacity> queue_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
+    std::atomic<std::uint64_t> dropped_control_{0};
     std::string error_;
 };
 

@@ -245,17 +245,14 @@ class SomeIpClient:
         return parse_header(raw[:HEADER_SIZE])
 
     # ---- 接收 ----
-    def _recv_exact(self, n: int) -> Optional[bytes]:
-        buf = b""
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                return None
-            buf += chunk
-        return buf
-
     def recv_message(self, timeout: Optional[float] = None) -> Optional[SomeIpMessage]:
-        """读一条完整报文；超时返回 None；对端关闭 / 帧非法抛异常。"""
+        """读一条完整报文。
+
+        超时返回 None 仅发生在**帧边界**（还没读到任何字节）；
+        如果半条报文读到一半超时，流已经无法对齐，按 ConnectionClosed 抛错，
+        避免下一次从帧中间解析导致假失败/错位。
+        对端关闭 / 帧非法也抛异常。
+        """
         if self.sock is None:
             self.connect()
         if timeout is None:
@@ -263,18 +260,35 @@ class SomeIpClient:
         if timeout <= 0:
             return None
         self.sock.settimeout(timeout)
+
+        head = b""
         try:
-            head = self._recv_exact(HEADER_SIZE)
+            while len(head) < HEADER_SIZE:
+                chunk = self.sock.recv(HEADER_SIZE - len(head))
+                if not chunk:
+                    raise ConnectionClosed("peer closed connection")
+                head += chunk
         except socket.timeout:
-            return None
-        if head is None:
-            raise ConnectionClosed("peer closed connection")
+            if not head:
+                return None
+            raise ConnectionClosed(
+                "timeout in the middle of a header (stream desynced)"
+            ) from None
+
         msg = parse_header(head)
         payload_len = 8 + msg.length - HEADER_SIZE
         if payload_len > 0:
-            body = self._recv_exact(payload_len)
-            if body is None:
-                raise ConnectionClosed("peer closed in the middle of a message")
+            body = b""
+            try:
+                while len(body) < payload_len:
+                    chunk = self.sock.recv(payload_len - len(body))
+                    if not chunk:
+                        raise ConnectionClosed("peer closed in the middle of a message")
+                    body += chunk
+            except socket.timeout:
+                raise ConnectionClosed(
+                    "timeout in the middle of a payload (stream desynced)"
+                ) from None
             msg.payload = body
         return msg
 

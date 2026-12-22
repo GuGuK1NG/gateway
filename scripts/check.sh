@@ -279,6 +279,24 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "[12] 7c 脚本静态检查（不依赖 vcan / 不跑 E2E）"
+# ---------------------------------------------------------------------------
+PYCACHE="/tmp/gw_check_pycache_$$"
+if PYTHONPYCACHEPREFIX="$PYCACHE" python3 -m py_compile \
+        scripts/someip_client.py scripts/test_someip_e2e.py >/tmp/gw_check_pyc.log 2>&1; then
+    ok "python 脚本语法通过（someip_client / test_someip_e2e）"
+else
+    bad "python 脚本语法错误，见 /tmp/gw_check_pyc.log"
+fi
+rm -rf "$PYCACHE"
+if bash -n scripts/capture_someip.sh scripts/setup_vcan.sh scripts/check.sh >/tmp/gw_check_sh.log 2>&1; then
+    ok "bash 脚本语法通过（capture_someip / setup_vcan / check）"
+else
+    bad "bash 脚本语法错误，见 /tmp/gw_check_sh.log"
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "=============================================="
 if [ "$FAIL" -ne 0 ]; then
     echo " 检查未通过"

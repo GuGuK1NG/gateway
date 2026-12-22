@@ -162,7 +162,7 @@ cansend vcan0 400#1234000000000000    # WheelSpeed=46.6km/h
 
 > 链路：CAN → DBC 解码 → `SomeIpGateway`（core）→ `TcpServer` Raw（SOME/IP `Length` 分帧）→ TCP 客户端。
 > **没有 4 字节长度前缀**；静态订阅用 `--static-subscribe`（演示便利 / 无 SD 的静态服务连接，SWS_CM_02201/02202/02203），SD 动态订阅在 M3.2.9。
-> 7a/7b/7c app 已完成并经真实 E2E 验证；Wireshark 截图待抓（A36）。静态订阅是演示便利 / 无 SD 静态服务连接；SD 动态订阅在 M3.2.9。
+> 7a/7b/7c app 已完成并经真实 E2E 验证；Wireshark 截图待抓（A36）。
 
 固定配置（`--dbc tests/data/sample.dbc`）：
 
@@ -216,8 +216,11 @@ RESPONSE+NOTIFICATION 交错、双客户端、一个断开另一个继续、`[st
 ```bash
 # 需要 root（tcpdump 抓 loopback）；固定端口 30501 便于 Decode As
 sudo ./scripts/capture_someip.sh --port 30501 --out docs/capture_someip.pcap
-# 若装了 tshark：自动用 `-d tcp.port==30501,someip` 校验 someip.messageid / someip.message_type
-# 没有 tshark：脚本打印 Wireshark 手动步骤
+# sudo 会重置 HOME；脚本用 SUDO_USER 的 home 找 demo，也可显式指定：
+# sudo ./scripts/capture_someip.sh --port 30501 --out docs/capture_someip.pcap \
+#     --bin "$HOME/build/debug/app/demo_someip_gateway"
+# 若装了 tshark：自动用 `-d tcp.port==30501,someip` 校验 REQUEST/RESPONSE/NOTIFICATION
+# 与 0x12348001/0x12348002；没有 tshark：脚本打印 Wireshark 手动步骤
 ```
 
 Wireshark 手动验证：
@@ -291,7 +294,7 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
 | Wireshark 抓包验证 | ⏳ M3.2.7c（`capture_someip.sh` 已就绪；截图待抓，A36） |
 
-> ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「符合 SOME/IP over TCP 规范」「支持 4 字节对齐」——这三项目前都没有。
+> ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「完整实现 SOME/IP over TCP 规范」「支持 4 字节对齐」——TCP 承载已实现，但只是子集：**无 SOME/IP-TP、无 4 字节对齐、无 SD/UDP**，这三项不要写成已实现。
 >
 > 补充说明：
 > - `ServiceClient` 目前只被单元测试使用，**尚未接入产品链路**（M3.2.9 接 SD 客户端 / probe 工具）。

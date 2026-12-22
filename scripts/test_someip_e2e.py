@@ -426,6 +426,8 @@ def scenario_events():
                       "A 的 RESPONSE = Ok（latest 已在 0.3s 内发布）")
                 # --simulate 下 payload 是模拟器的变化值（不是确定性金标）；
                 # 只能断言：是最近一次已发布值（出现在收到的 EngineData 通知里）、长度 8、数值在范围内。
+                # 注：latest 的精确性（新 CAN 已到但未发布时仍返回旧值）由 test_gateway_core 的
+                # latest_methods / A25 用例钉死；这里只做 membership 一致性检查。
                 eng_payloads = {m.payload for _, m in a_eng}
                 check(r.payload in eng_payloads,
                       "A 的 GetEngineData RESPONSE payload 等于某条已收到的 EngineData 通知")
