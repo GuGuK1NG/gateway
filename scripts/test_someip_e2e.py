@@ -414,6 +414,9 @@ def scenario_events():
             a_msgs = results.get("A", [])
             b_msgs = results.get("B", [])
 
+            a_eng, a_veh = split_events(a_msgs)
+            b_eng, b_veh = split_events(b_msgs)
+
             a_resp = [m for _, m in a_msgs
                       if m.client == req.client and m.session == req.session]
             check(len(a_resp) == 1, "A 收到 1 条匹配的 RESPONSE（与 NOTIFICATION 交错）")
@@ -421,13 +424,20 @@ def scenario_events():
                 r = a_resp[0]
                 check(r.message_type == MSG_RESPONSE and r.return_code == RC_OK,
                       "A 的 RESPONSE = Ok（latest 已在 0.3s 内发布）")
-                check(r.payload == ENGINE_GOLDEN,
-                      "A 的 GetEngineData payload = 金标 44 91 A0 00 C2 70 00 00")
+                # --simulate 下 payload 是模拟器的变化值（不是确定性金标）；
+                # 只能断言：是最近一次已发布值（出现在收到的 EngineData 通知里）、长度 8、数值在范围内。
+                eng_payloads = {m.payload for _, m in a_eng}
+                check(r.payload in eng_payloads,
+                      "A 的 GetEngineData RESPONSE payload 等于某条已收到的 EngineData 通知")
+                resp_ok = len(r.payload) == 8
+                if resp_ok:
+                    rpm, coolant = struct.unpack(">ff", r.payload)
+                    resp_ok = (ENGINE_RPM_RANGE[0] <= rpm <= ENGINE_RPM_RANGE[1]
+                               and ENGINE_TEMP_RANGE[0] <= coolant <= ENGINE_TEMP_RANGE[1])
+                check(resp_ok, "A 的 GetEngineData RESPONSE payload 长度 8、数值在模拟范围内")
             check(len([m for _, m in a_msgs if m.message_type == MSG_NOTIFICATION]) > 0,
                   "A 在收到 RESPONSE 的同时也收到 NOTIFICATION")
 
-            a_eng, a_veh = split_events(a_msgs)
-            b_eng, b_veh = split_events(b_msgs)
             check_notification_headers_and_ranges("A", a_eng, a_veh)
             check_notification_headers_and_ranges("B", b_eng, b_veh)
             check(len(b_eng) > 0 and len(b_veh) > 0,

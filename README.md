@@ -1,6 +1,6 @@
 # gateway
 
-RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a Raw/close、7b core 完成；7c 脚本与契约已就绪，demo 验收后收尾）**。
+RK3568 车载 CAN-以太网网关。当前进度：**M3.2.7 整合进行中（7a/7b/7c app + E2E 已完成；待 Wireshark 截图收尾）**。
 
 > 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；设计/学习文档在 [docs/](docs/)；已完成/未完成能力见文末「已实现矩阵」。
 
@@ -162,7 +162,7 @@ cansend vcan0 400#1234000000000000    # WheelSpeed=46.6km/h
 
 > 链路：CAN → DBC 解码 → `SomeIpGateway`（core）→ `TcpServer` Raw（SOME/IP `Length` 分帧）→ TCP 客户端。
 > **没有 4 字节长度前缀**；静态订阅用 `--static-subscribe`（演示便利 / 无 SD 的静态服务连接，SWS_CM_02201/02202/02203），SD 动态订阅在 M3.2.9。
-> 7a/7b 已完成；7c 的 `demo_someip_gateway`、`app/can_source`、`app/peer_bridge` 由你实现，下面脚本与契约已就绪。
+> 7a/7b/7c app 已完成并经真实 E2E 验证；Wireshark 截图待抓（A36）。静态订阅是演示便利 / 无 SD 静态服务连接；SD 动态订阅在 M3.2.9。
 
 固定配置（`--dbc tests/data/sample.dbc`）：
 
@@ -283,12 +283,13 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
 | SOME/IP-SD 报文解析（两种 Entry 分流） | ✅（状态机待 M3.2.9） |
 | TcpServer Raw 帧模式 + 跨线程 close（M3.2.7a） | ✅（195 checks；旧 LengthPrefix 89 checks 保持全绿） |
 | SomeIpGateway core：配置校验 / 静态订阅 / 周期事件 / LatestMethod（M3.2.7b） | ✅（299 checks；单线程、不碰 socket） |
-| TCP 上承载 SOME/IP（demo + E2E） | ⏳ M3.2.7c |
+| demo_someip_gateway + can_source + peer_bridge（M3.2.7c） | ✅（E2E 4 场景通过；ASan/UBSan 下 E2E 通过） |
+| TCP 上承载 SOME/IP（demo + E2E） | ✅（真实 vcan0 E2E：golden/events/framing/exit；静态订阅演示模式，无 SD） |
 | **UDP 传输 / 组播** | ❌ 未实现（M3.2.8） |
 | **SOME/IP-SD 服务发现（Offer/Find/订阅状态机）** | ❌ 未实现（M3.2.9） |
 | **序列化 4 字节对齐** | ❌ 未实现（SOME/IP 基础类型默认紧凑排列，无填充） |
 | **数组(array) 序列化** | ❌ 未实现（只有 string/bytes） |
-| Wireshark 抓包验证 | ⏳ M3.2.7c |
+| Wireshark 抓包验证 | ⏳ M3.2.7c（`capture_someip.sh` 已就绪；截图待抓，A36） |
 
 > ⚠️ **简历措辞必须与本表一致。** 不要写「事件组播」「符合 SOME/IP over TCP 规范」「支持 4 字节对齐」——这三项目前都没有。
 >
@@ -318,9 +319,10 @@ optional 的代价：每格多一个 bool，`emplace`/`reset` 多一次状态判
   - [x] **M3.2.4 事件订阅与发布**（196 checks · 三元组订阅键 / Client ID=0 / 服务级版本 / 订阅校验）〔6c 返工 + 收尾〕
   - [x] **M3.2.5 SOME/IP 流式分帧**（106 checks · 粘包/半包/长度损坏不可恢复）
   - [x] **M3.2.6b SOME/IP-SD 解析**（269 checks · 两种 Entry 分流 / 金标 / 四类错误 / 截断扫描）
-  - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（进行中）
+  - [ ] **M3.2.7 整合：core 层 + TcpServer Raw 模式 + demo + Wireshark**（进行中：app/E2E 已通过，待 Wireshark 截图）
     - [x] **7a TcpServer Raw 模式 + 跨线程 close**（`test_tcp_server` 89 → 195 checks；TSan/ASan/UBSan 干净；默认 LengthPrefix 行为不变）
     - [x] **M3.2.7b core：SomeIpGateway**（299 checks · 配置校验/静态订阅/周期事件/LatestMethod · 不依赖 net/）
-    - [ ] **7c demo + Python E2E + Wireshark**（下一步：`demo_someip_gateway` / `can_source` / `peer_bridge` / E2E 脚本）
+    - [x] **7c app + E2E**（`can_source` / `peer_bridge` / `demo_someip_gateway`；`test_someip_e2e.py` 4 场景通过；A28 `test_integration.py` 3 场景通过；ASan/UBSan E2E 通过）
+    - [ ] **Wireshark 截图**（A36：运行 `sudo ./scripts/capture_someip.sh`，Wireshark 解码后截图放 `docs/`；完成即 7c 收尾）
 - [ ] M4 可靠性
 - [ ] M5 性能调优与报告
