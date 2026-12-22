@@ -239,22 +239,26 @@ Wireshark 手动验证：
 > pcap 本身是好的（`docs/capture_someip.pcap`，173 包；已核对含 `0x12348001`/`0x12348002` 与
 > REQUEST/RESPONSE/NOTIFICATION），只需在 Wireshark 里真正启用 SOME/IP 后重截。
 
-**重做步骤（Windows Wireshark，pcap 不用重抓）**：
+**重做步骤（Windows Wireshark，pcap 不用重抓；约 30 秒）**：
 
-1. 打开 `docs/capture_someip.pcap`；
+1. 打开 `docs/capture_someip.pcap`；窗口保持/恢复**三窗格**（包列表 + 详情 + 字节），并让**显示过滤器栏露出**（View → Reset Layout 可恢复）；
 2. **右键任意帧 → Decode As…** → 左侧选 `TCP port 30501`（或类似端口项）→ 右侧选 **SOME/IP** → OK；
    （或首选项 → Protocols → SOME/IP 启用并把 30501 加进 TCP 端口）
 3. 显示过滤器输入 `someip`；确认 Protocol 列变成 **SOME/IP**。
    Info 列会显示 `SOME/IP (Service ID: 0x1234, Method ID: …, Length: …)`——**不会出现 Request/Notification 字样**；
    报文类型看展开树里的 **Message Type**，或右键列头加一列自定义字段 `someip.messagetype`
    （Wireshark 官方字段名；`someip.messageid`/`someip.clientid`/`someip.sessionid`/`someip.interfaceversion` 等同理无下划线）。
-4. 选一条 **`Method ID: 0x8002`、`Length: 13`** 的帧（VehicleStatus Notification，16B 头 + 5B payload），
-   **点开 SOME/IP Protocol 节点**，截图需能看见：Message ID `0x1234:0x8002`、Length、Client ID=0x0000、
-   Session ID=0x0000、Protocol Version=1、Interface Version=1、**Message Type=Notification (0x02)**、Return Code；
-   底部/树里同时露出该帧 payload 字节；
-5. 覆盖保存为 `docs/wireshark_someip.png`，交回核对后再把本行/矩阵 Wireshark 改为 ✅。
+4. 选 **第 14 帧**：`Method ID: 0x8002`、`Length: 13`、payload **`41 10 00 00 00`**（= 9.0 km/h + brake=0）；
+   （或第 20 帧 = `41 20 00 00 00` 10.0 km/h、第 28 帧 = `41 30 00 00 00` 11.0 km/h；任意 0x8002/Length 13 均可）
+   **点开 SOME/IP Protocol 节点**，整窗截图需同时可见：
+   - 包列表：`someip` 过滤器、Protocol=SOME/IP、帧 10（REQUEST `0x1234:0x0001` Length 8）与帧 12（RESPONSE Length 16）、以及 0x8002 帧；
+   - 详情树：Message ID `0x1234:0x8002`、Length、Client ID=0x0000、Session ID=0x0000、Protocol Version=1、
+     Interface Version=1、**Message Type=Notification (0x02)**、Return Code=0x00；
+   - 底部字节窗：该帧 payload `41 10 00 00 00`。
+5. 覆盖保存为 `docs/wireshark_someip.png`（并删除临时的 `docs/wire_shark2.png`）；交回核对后再把本行/矩阵 Wireshark 改为 ✅。
 
 > **关于金标**：这份 `capture_someip.pcap` 是 `--simulate` 抓的，payload 是模拟器当拍值（不是固定金标）；
+> 例如帧 14 的 VehicleStatus 是 `41 10 00 00 00`（9.0 km/h, brake=0），帧 12 的 RESPONSE 是动态 EngineData；
 > 确定性金标 `44 91 A0 00 C2 70 00 00` / `42 3A 66 66 01` 由 E2E `golden` 场景（`cansend` 注入）与 core 用例覆盖。
 > 截图里的 payload 按字段解码对照即可（`0x8001` = 4B f32 rpm + 4B f32 degC；`0x8002` = 4B f32 km/h + 1B u8 brake）。
 >
